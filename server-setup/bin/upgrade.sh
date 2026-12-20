@@ -118,11 +118,11 @@ ask() { read -r -p "$1 [y/N] " a; [ "$a" = y ] || [ "$a" = Y ]; }
 
 say "1/7 Changes $CUR -> $NEW"
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  gh api "repos/vectorize-io/hindsight/compare/v$CUR...v$NEW" \
+  gh api "repos/hindsightai/hindsight/compare/v$CUR...v$NEW" \
     --jq '.commits[] | .sha[0:7] + "  " + (.commit.message | split("\n")[0])' 2>/dev/null \
-    || echo "(couldn't fetch the commit diff via gh — check https://github.com/vectorize-io/hindsight/releases manually)"
+    || echo "(couldn't fetch the commit diff via gh — check https://github.com/hindsightai/hindsight/releases manually)"
 else
-  echo "(gh not available/authenticated — check https://github.com/vectorize-io/hindsight/releases manually)"
+  echo "(gh not available/authenticated — check https://github.com/hindsightai/hindsight/releases manually)"
 fi
 
 if [ "$YES" != 1 ]; then

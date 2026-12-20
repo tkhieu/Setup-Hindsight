@@ -18,7 +18,15 @@ printf '%s\n' "$*" >> "$CURL_LOG"
 case "$*" in
   *ghcr.io/token*) printf '{"token":"fake"}' ;;
   *ghcr.io/v2/*) printf '%s' "${GHCR_STATUS:-200}" ;;
-  *releases/latest*) printf '%s\n%s' "$RELEASE_BODY" "${RELEASE_STATUS:-200}" ;;
+  *releases/latest*)
+    if [ "${RELEASE_STATUS:-200}" = 301 ]; then
+      case " $* " in
+        *' -L --max-redirs 5 '*) printf '%s\n200' "$RELEASE_BODY" ;;
+        *) printf '%s\n301' '{"message":"Moved Permanently"}' ;;
+      esac
+    else
+      printf '%s\n%s' "$RELEASE_BODY" "${RELEASE_STATUS:-200}"
+    fi ;;
   *) exit 1 ;;
 esac
 SH
@@ -59,6 +67,10 @@ assert_count() { [ "$(wc -l < "$NOTIFY_ARGS")" -eq "$1" ] || { echo "wrong notif
 assert_no_secret_argv() { ! grep -Fq SECRET-CANARY "$NOTIFY_ARGS" && ! grep -Fq SECRET-CANARY "$CURL_LOG"; }
 
 release 1.2.0
+RELEASE_STATUS=301; export RELEASE_STATUS
+run --dry-run > "$T/redirect.out"
+grep -Fq "[dry-run] would send notification 'Hindsight 1.2.0 available (manual upgrade)'" "$T/redirect.out"
+unset RELEASE_STATUS
 run --dry-run > "$T/first-dry.out"
 [ ! -e "$T/repo/server-setup/.ops.lock" ]
 [ ! -e "$HOME/.local/state/hindsight/upgrade-notified" ]

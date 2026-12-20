@@ -1,7 +1,7 @@
 # Our own compose file — there is no upstream docker-compose.yaml to check
 # out and override here (unlike Multica/Omnigent). Adapted from the official
 # external-pg example (verified against the v1.1.0 tag source):
-#   https://github.com/vectorize-io/hindsight/blob/main/docker/docker-compose/external-pg/docker-compose.yaml
+#   https://github.com/hindsightai/hindsight/blob/main/docker/docker-compose/external-pg/docker-compose.yaml
 #
 # Differences from that example, all deliberate:
 #   - Both ports bound to 127.0.0.1 only (the example publishes 8888/9999

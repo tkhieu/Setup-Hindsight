@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Weekly check for a new Hindsight upstream release (vectorize-io/hindsight).
+# Weekly check for a new Hindsight upstream release (hindsightai/hindsight).
 # PATCH bumps (same MAJOR.MINOR, higher PATCH, e.g. 1.1.0 -> 1.1.1) are
 # upgraded AUTOMATICALLY via `bin/upgrade.sh --yes --auto-rollback --smoke`;
 # MINOR/MAJOR bumps are never applied automatically, only reported. All
@@ -25,7 +25,7 @@ REPO_ROOT="$(cd "$CONFIG_DIR/.." && pwd)"
 # shellcheck disable=SC1091
 . "$CONFIG_DIR/bin/lib/lock.sh"
 
-UPSTREAM_REPO="vectorize-io/hindsight"
+UPSTREAM_REPO="hindsightai/hindsight"
 NOTIFIED_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/hindsight/upgrade-notified"
 OPS_NOTIFY_BIN="${OPS_NOTIFY_BIN:-$HOME/.local/bin/ops-notify}"
 # Generous but FINITE bound on git fetch/push below — every curl call here
@@ -64,7 +64,7 @@ GH_API_STATUS=""
 GH_API_BODY=""
 gh_api() {  # gh_api <path>
   local out
-  out="$(curl -sS --connect-timeout 10 --max-time 30 -w '\n%{http_code}' \
+  out="$(curl -sS -L --max-redirs 5 --connect-timeout 10 --max-time 30 -w '\n%{http_code}' \
     -H 'Accept: application/vnd.github+json' \
     -H 'X-GitHub-Api-Version: 2022-11-28' \
     "https://api.github.com$1")"
