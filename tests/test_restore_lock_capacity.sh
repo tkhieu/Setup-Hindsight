@@ -168,4 +168,63 @@ cd - >/dev/null
 rm -rf "$T3"
 trap - EXIT
 
+# ============================================================================
+# 4. 'hs exec' prints a VALID-LOOKING GUC value but the command itself
+#    exits nonzero (e.g. a mid-restart docker/psql that still flushed
+#    buffered output before dying) -- must refuse, never pass through on
+#    the strength of the digit-format check alone, and never call
+#    createdb/stop hindsight either.
+# ============================================================================
+T4="$(mktemp -d)"
+trap 'rm -rf "$T4"' EXIT
+make_sandbox "$T4"
+make_dump "$T4" 40
+cat > "$T4/bin/hs" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$T4/hs.log"
+case "\$1" in
+  stop|start)
+    echo "fake-hs: VIOLATION: '\$1' called despite the lock-capacity refusal" >&2
+    exit 9 ;;
+  up|ps|url)
+    exit 0 ;;
+  exec)
+    shift
+    case "\$*" in
+      *"DROP DATABASE"*)
+        echo "fake-hs: VIOLATION: reached '\$*'" >&2
+        exit 9 ;;
+      *pg_isready*) exit 0 ;;
+      *"show max_locks_per_transaction"*) echo 10; exit 1 ;;
+      *"show max_connections"*) echo 20 ;;
+      *"show max_prepared_transactions"*) echo 0 ;;
+      *"SELECT count"*) echo 1 ;;
+    esac
+    has_stdin=0
+    prev=""
+    for a in "\$@"; do
+      if [ "\$prev" = "-f" ] && [ "\$a" = "-" ]; then has_stdin=1; fi
+      prev="\$a"
+    done
+    [ "\$has_stdin" = 1 ] && cat >/dev/null
+    exit 0 ;;
+  *)
+    exit 0 ;;
+esac
+EOF
+chmod +x "$T4/bin/hs"
+
+cd "$T4"
+if out="$(./bin/restore-db.sh --drill "$T4/fixture-dump.sql.gz" </dev/null 2>&1)"; then
+  echo "FAIL: expected --drill to refuse when 'hs exec' exits nonzero despite printing a valid-looking GUC value"
+  echo "$out"
+  exit 1
+fi
+printf '%s\n' "$out" | grep -qi "hs exec exited 1" \
+  || { echo "FAIL: refusal message does not name the nonzero hs exec exit code:"; echo "$out"; exit 1; }
+grep -q createdb "$T4/hs.log" && { echo "FAIL: createdb was called despite the nonzero-exit GUC read:"; cat "$T4/hs.log"; exit 1; }
+cd - >/dev/null
+rm -rf "$T4"
+trap - EXIT
+
 echo ok

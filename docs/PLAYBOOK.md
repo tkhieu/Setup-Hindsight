@@ -591,9 +591,10 @@ cố. Cùng kịch bản đó ở `max_locks_per_transaction=1024`: thử tới 
 hết `max_connections=100` của chính container, không thể mở nhiều
 session đồng thời hơn để thử tiếp) — KHÔNG lỗi; ngưỡng lỗi thật của 1024
 trong kịch bản này VẪN CHƯA biết, chỉ biết nó cao hơn mức có thể thử ở
-đây. Nói cách khác: 1024 cho dư địa rất lớn so với 64 trong đúng kịch bản
-gây ra sự cố thật, nhưng "rất lớn" ở đây là so với giới hạn thử nghiệm,
-không phải một con số đã đo được.
+đây. Nói cách khác: 1024 cho dư địa rất lớn so với 64 trong kịch bản tái
+hiện ĐÚNG LỖI đã quan sát ở sự cố thật (nguyên nhân thật của sự cố CHƯA
+được chứng minh — xem đoạn trên), nhưng "rất lớn" ở đây là so với giới
+hạn thử nghiệm, không phải một con số đã đo được.
 
 Chi phí: ~54.4MB shared memory cố định lúc Postgres khởi động (đo bằng
 `pg_shmem_allocations`), không tính theo số connection hay số bank. **Đây

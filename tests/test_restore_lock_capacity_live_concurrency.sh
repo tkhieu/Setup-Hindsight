@@ -6,10 +6,14 @@
 # max_connections=100, max_prepared_transactions=0) the OLD dump-only
 # model's budget was 6400/2=3200, so 3065 would have PASSED -- yet the
 # real restore at exactly that config failed with "out of shared memory".
-# The missing term is the live app: one live session was observed holding
-# ~2900 locks (Postgres's planner takes an AccessShareLock on every index
-# of a table it plans a query against) -- here, on the dump's busiest
-# table (memory_units-shaped, ~2902 indexes). This fixture reproduces that
+# The term missing from that old model is live app concurrency: one live
+# session was separately observed holding ~2900 locks (Postgres's planner
+# takes an AccessShareLock on every index of a table it plans a query
+# against) -- here, on the dump's busiest table (memory_units-shaped,
+# ~2902 indexes). That is the most likely explanation for the gap, not a
+# confirmed one: how many concurrent sessions were actually touching
+# memory_units at the moment of the real failure was never recorded (see
+# check_lock_capacity's own comment in bin/restore-db.sh). This fixture reproduces that
 # exact shape (33 tables, 2 sequences, 2969 indexes with 2902 of them on
 # ONE table, 61 constraints = 3065 total) and asserts the model now
 # refuses at the failing config and accepts at the fixed one, plus the

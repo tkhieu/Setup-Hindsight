@@ -169,3 +169,122 @@ grep -q '^HINDSIGHT_VERSION=1.1.0$' "$T4/version.env" || { echo "FAIL: version.e
 rm -rf "$T4"
 trap - EXIT
 echo "ok - upgrade.sh exits 4 (not a bare 1) when the preflight cannot read the live catalog, before pulling or stopping anything"
+
+# ============================================================================
+# 5. 'hs exec' prints a VALID-LOOKING number on stdout but the command
+#    itself exits nonzero (e.g. a mid-restart docker/psql that still
+#    flushed buffered output before dying). The pipe into `tr` must not
+#    hide that exit code behind a digit-format check that would otherwise
+#    accept it as a real reading.
+# ============================================================================
+T5="$(mktemp -d)"
+trap 'rm -rf "$T5"' EXIT
+setup_common "$T5"
+: > "$T5/hs.log"
+cat > "$T5/bin/hs" <<EOF
+#!/bin/sh
+echo "\$*" >> "$T5/hs.log"
+case "\$1" in
+  exec)
+    shift
+    case "\$*" in
+      *"relkind IN"*) echo 3065; exit 1 ;;
+      *"i.indrelid"*) echo 2902 ;;
+      *"show max_locks_per_transaction"*) echo 64 ;;
+      *"show max_connections"*) echo 100 ;;
+      *"show max_prepared_transactions"*) echo 0 ;;
+    esac
+    exit 0 ;;
+  pull) exit 0 ;;
+  stop) exit 0 ;;
+  ps) exit 0 ;;
+  up) exit 0 ;;
+  ready) exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$T5/bin/hs"
+
+cd "$T5"
+set +e
+out5="$(PATH="$T5/bin:$PATH" ./bin/upgrade.sh --yes 1.1.1 </dev/null 2>&1)"
+rc5=$?
+set -e
+cd "$HERE"
+
+[ "$rc5" -eq 4 ] || { echo "$out5"; echo "FAIL: expected upgrade.sh to exit 4 when 'hs exec' exits nonzero despite printing a valid-looking number, got $rc5"; exit 1; }
+printf '%s\n' "$out5" | grep -qi "hs exec exited 1" || { echo "$out5"; echo "FAIL: refusal message does not name the nonzero hs exec exit code"; exit 1; }
+grep -qE '^pull( |$)' "$T5/hs.log" && { echo "FAIL: 'hs pull' was called despite the unreadable (nonzero-exit) catalog read:"; cat "$T5/hs.log"; exit 1; }
+grep -q '^HINDSIGHT_VERSION=1.1.0$' "$T5/version.env" || { echo "FAIL: version.env must be unchanged"; exit 1; }
+
+rm -rf "$T5"
+trap - EXIT
+echo "ok - upgrade.sh exits 4 when 'hs exec' exits nonzero even though it printed a valid-looking number"
+
+# ============================================================================
+# 6. 'hs exec' HANGS (and ignores SIGTERM, like a stuck docker exec) during
+#    the live-catalog read. With the read timeout and its kill-after both
+#    overridden to be short, the preflight must still exit 4 promptly
+#    instead of hanging the whole upgrade forever, and the hung child must
+#    actually be gone afterward (via the `-k` KILL, since it ignores TERM).
+# ============================================================================
+T6="$(mktemp -d)"
+trap 'rm -rf "$T6"' EXIT
+setup_common "$T6"
+: > "$T6/hs.log"
+cat > "$T6/bin/hs" <<EOF
+#!/bin/sh
+echo "\$*" >> "$T6/hs.log"
+case "\$1" in
+  exec)
+    shift
+    case "\$*" in
+      *"relkind IN"*)
+        echo \$\$ > "$T6/hang.pid"
+        trap '' TERM
+        exec sleep 999999 ;;
+      *"i.indrelid"*) echo 2902 ;;
+      *"show max_locks_per_transaction"*) echo 64 ;;
+      *"show max_connections"*) echo 100 ;;
+      *"show max_prepared_transactions"*) echo 0 ;;
+    esac
+    exit 0 ;;
+  pull) exit 0 ;;
+  stop) exit 0 ;;
+  ps) exit 0 ;;
+  up) exit 0 ;;
+  ready) exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$T6/bin/hs"
+
+cd "$T6"
+set +e
+out6="$(PATH="$T6/bin:$PATH" HINDSIGHT_LOCK_CAPACITY_READ_TIMEOUT=1 HINDSIGHT_LOCK_CAPACITY_READ_KILL_AFTER=1 timeout 15 ./bin/upgrade.sh --yes 1.1.1 </dev/null 2>&1)"
+rc6=$?
+set -e
+cd "$HERE"
+
+[ "$rc6" -eq 4 ] || { echo "$out6"; echo "FAIL: expected upgrade.sh to exit 4 when the live-catalog read hangs, got $rc6 (124 would mean our own test harness timeout fired -- the preflight never returned at all)"; exit 1; }
+printf '%s\n' "$out6" | grep -qi "exceeded 1s" || { echo "$out6"; echo "FAIL: refusal message does not mention the read timeout"; exit 1; }
+[ -f "$T6/hang.pid" ] || { echo "FAIL: the hanging read was never reached"; exit 1; }
+hang_pid="$(cat "$T6/hang.pid")"
+sleep 0.5
+# A zombie ('Z', state field of `ps -o stat=`) means the KILL already
+# landed and the process is dead, just not yet reaped by its parent --
+# that is a normal, harmless race against this check, not a leftover.
+# Still running (R/S/D/...) is the real "-k did not work" failure.
+hang_state="$(ps -o stat= -p "$hang_pid" 2>/dev/null | tr -d '[:space:]')"
+case "$hang_state" in
+  '' | Z*) : ;;
+  *)
+    echo "FAIL: leftover hung process $hang_pid (state '$hang_state') still running after the read timeout -- the kill-after did not really stop it"
+    kill -9 "$hang_pid" 2>/dev/null || true
+    exit 1
+    ;;
+esac
+
+rm -rf "$T6"
+trap - EXIT
+echo "ok - upgrade.sh exits 4 within a short overridden timeout when the live-catalog read hangs, and the TERM-ignoring child is actually killed"

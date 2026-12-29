@@ -5,11 +5,16 @@
 # The dump's OWN object count alone is not what makes 64 fail for this
 # schema -- measured in a scratch container, 64 tolerates up to 7356
 # plain objects, or up to 14708 real HNSW indexes on one table, well
-# above this schema's ~3065 objects. What pushes the real restore over is
-# the ADDED live-concurrency term (a concurrent session querying the
-# dump's busiest table locks every one of its indexes too, on top of the
-# import's own locks) -- reproduced directly at exactly this config in
-# tests/test_restore_lock_capacity_live_concurrency.sh. This test only
+# above this schema's ~3065 objects. The ADDED live-concurrency term (a
+# concurrent session querying the dump's busiest table locks every one of
+# its indexes too, on top of the import's own locks) is the most likely
+# explanation for why the real restore failed at this config -- it
+# reproduces the exact same error directly in
+# tests/test_restore_lock_capacity_live_concurrency.sh, but how many
+# concurrent sessions were actually touching that table at the moment of
+# the real failure was never recorded, so this is evidence for the
+# likeliest explanation, not proof of the real incident's actual cause
+# (see check_lock_capacity's own comment in bin/restore-db.sh). This test only
 # locks in that compose.yaml's db service raises max_locks_per_transaction
 # well above the pgvector image's default (64) via its own `command:`,
 # without replacing the image's normal entrypoint/startup (no entrypoint:
@@ -42,7 +47,7 @@ mlpt="$(printf '%s' "$cmd_line" | sed -E 's/.*max_locks_per_transaction=([0-9]+)
 [ -n "$mlpt" ] && [ "$mlpt" != "$cmd_line" ] || { echo "could not parse max_locks_per_transaction's value from: $cmd_line"; exit 1; }
 
 IMAGE_DEFAULT=64
-[ "$mlpt" -gt "$IMAGE_DEFAULT" ] || { echo "db max_locks_per_transaction ($mlpt) is not above the pgvector image's default ($IMAGE_DEFAULT) -- this is the exact setting that caused the real restore failure"; exit 1; }
+[ "$mlpt" -gt "$IMAGE_DEFAULT" ] || { echo "db max_locks_per_transaction ($mlpt) is not above the pgvector image's default ($IMAGE_DEFAULT) -- this is the exact setting value present during the real restore failure"; exit 1; }
 
 # Sanity ceiling, not a hard product requirement: a value this large would
 # almost certainly be a typo, and each unit costs real shared memory
