@@ -437,6 +437,79 @@ trước khi restore (§6) fail trên đúng server mới cài.
 theo bucket không có quyền `CreateBucket`, mà rclone mặc định gọi nó để
 kiểm tra bucket tồn tại trước khi upload → mọi lần ghi fail với
 `CreateBucket 403 AccessDenied`. Lỗi này trông hệt như credential sai.
+
+**Dump tạm không còn nằm trên `/tmp`.** `bin/backup-r2.sh` (chế độ `6h`) và
+`bin/restore-db.sh` ghi file dump nén đầy đủ qua `dump_tmp_dir()`
+(`bin/lib/dump.sh`): ưu tiên `TMPDIR` nếu bạn/một đơn vị systemd tự set nó,
+rồi đến `HINDSIGHT_BACKUP_TMPDIR`, mặc định `backups/tmp` — cùng ổ đĩa với
+`backups/` (còn ~28GB trống), **không phải** `/tmp` (tmpfs RAM, quota theo
+user chỉ 2-2.8GB tuỳ lần boot — nguyên nhân outage backup R2 từ
+2026-12-20 đến 2026-12-28: dump nén ~2.64GB vượt quota). **Chỉ mặc định
+`backups/tmp` mới tự `mkdir -p`** — nếu bạn set tay `TMPDIR` hoặc
+`HINDSIGHT_BACKUP_TMPDIR` thì thư mục đó phải đã tồn tại và ghi được sẵn,
+script **không bao giờ** tự tạo nó (set nhầm đường dẫn/sai filesystem thì
+báo lỗi rõ ngay thay vì âm thầm tạo ra một thư mục không ai định dùng).
+File dump tạm luôn mode `0600`. Mỗi lần chạy quét và xoá file tạm còn sót
+lại từ lần chạy trước bị `SIGKILL` (tín hiệu duy nhất không trap được —
+`SIGTERM`/`SIGINT`/`SIGHUP`, kể cả qua `timeout` ở `upgrade.sh` hay
+`TimeoutStartSec` của systemd, đều dọn dẹp và thoát khác 0 ngay) — tiền tố
+file tạm giờ **gắn riêng theo từng checkout** (sha256 của đường dẫn
+`CONFIG_DIR` — dùng sha256 chứ không phải `cksum` 32-bit vì `cksum` **va
+chạm thật** giữa hai đường dẫn checkout khác nhau, đã xác nhận cụ thể),
+nên nếu hai checkout trỏ chung một thư mục tạm (ví dụ cùng
+`TMPDIR=/var/tmp`) thì mỗi bên chỉ bao giờ quét/xoá đúng file của chính
+mình, không đụng tới file checkout kia đang dùng dở. Việc quét cũng chỉ
+khớp đúng hình dạng tên file thật sự tạo ra (tiền tố + 6 ký tự ngẫu nhiên
++ `.sql.gz`) nên một file cùng tiền tố nhưng khác hình dạng (ví dụ
+`<tiền-tố>.notes`) không bao giờ bị đụng tới; bỏ qua symlink và thư mục
+trùng tên (không theo, không xoá); và không bao giờ làm hỏng lần chạy
+chỉ vì gặp một file phải bỏ qua — chỉ xoá file thật (`-f`) mà chính user
+này sở hữu, **không bao giờ** đụng tới `backups/` hay file của
+process/checkout khác. Lưu ý: việc quét này chỉ dọn file dump tạm — một
+lần chạy `restore-db.sh --drill` bị `SIGKILL` vẫn có thể để lại database
+`restoretest_*` hoặc container `drill-full` chưa dọn; đây là khoảng trống
+có sẵn từ trước, thay đổi này không khắc phục.
+
+⚠️ Nếu server đang có drop-in tạm thời đặt `TMPDIR=/var/tmp` riêng cho
+`hindsight-backup@.service` (file
+`~/.config/systemd/user/hindsight-backup@.service.d/tmpdir.conf`) — sau
+khi deploy bản có `dump_tmp_dir()` ở trên thì không còn cần nữa (mặc định
+mới đã tự dùng `backups/tmp` trên ổ đĩa mà không cần `TMPDIR`). Xoá nó đi
+cho gọn (không bắt buộc — `TMPDIR` set tay luôn được tôn trọng, không xung
+đột với mặc định mới):
+
+```bash
+rm ~/.config/systemd/user/hindsight-backup@.service.d/tmpdir.conf
+systemctl --user daemon-reload
+```
+
+**`daily`/`weekly`/`monthly` kiểm tuổi bản `6h` mới nhất trước khi coi là
+xong.** Luôn copy bản `6h` mới nhất sang tầng đích TRƯỚC (không bao giờ để
+mất bản tốt cuối cùng chỉ vì tầng `6h` tự nó đang hỏng — bản `6h` hết hạn
+sau 7 ngày theo lifecycle rule, §4.3), nhưng nếu bản đó cũ hơn
+`HINDSIGHT_BACKUP_STALE_HOURS` (mặc định **18 giờ** — chịu được đúng một
+lần `6h` bị lỡ, ~12 giờ, nhưng không chịu được outage cỡ một ngày; so sánh
+tính theo **giây**, không làm tròn xuống giờ, nên ví dụ 18h30m luôn bị
+coi là quá hạn với ngưỡng 18h) thì script thoát khác 0, in rõ tên
+bản/tuổi (dạng `XhYm old`)/ngưỡng, để `OnFailure`
+(`systemd/hindsight-backup@.service`) gửi Telegram. Biến này chỉ được đọc
+khi thật sự cần promote (`daily`/`weekly`/`monthly`) — set sai hay để
+rỗng không ảnh hưởng gì tới `6h`; nếu set thì phải là số nguyên dương
+**từ 1 đến 8760 giờ (1 năm)** — quá 8760 cũng bị coi là invalid, không
+được để rỗng, số có số 0 ở đầu như `08` vẫn hợp lệ (miễn giá trị thật sự
+trong khoảng 1-8760). Trần 8760 không chỉ là giới hạn nghiệp vụ hợp lý mà
+còn chặn một lớp lỗi khác: hai giá trị có thật từng lọt qua kiểm tra cũ —
+`2562047788015216` (làm một bản mới toanh bị coi là "cũ", do tràn số khi
+nhân 3600) và `18446744073709551617` (được chấp nhận thẳng, do tràn số
+tương tự) — giờ bị loại ngay từ bước đếm số chữ số, trước khi có phép
+tính nào chạy. Một bản
+`6h` có stamp **trong tương lai** (lệch giờ hệ thống) được chấp nhận là
+"mới" trong khoảng 5 phút sai lệch cho phép; lệch xa hơn thì script từ
+chối luôn (không bao giờ âm thầm coi là mới chỉ vì tuổi tính ra âm). Đây
+đúng là cách phát hiện sự cố 2026-12-20→28: tầng `6h` lỗi liên tục 9 ngày
+nhưng `daily` (rồi `weekly` ngày 27/12) vẫn "thành công" vì chỉ re-copy
+đúng bản 20/12 mỗi lần — không có cơ chế này thì không ai biết tầng `6h`
+đã chết.
 ---
 
 ## 6. Restore (thật)
@@ -864,6 +937,10 @@ Unit `hindsight-backup@.service` và `hindsight-upgrade-check.service` gửi Tel
 | Cùng lúc 3 app backup, máy chậm hẳn lúc 01:00-01:35 (giờ local server, xem §5) | Multica/Omnigent/Hindsight timer gần giờ nhau (đã lệch 5-15 phút có chủ đích, nhưng `RandomizedDelaySec` vẫn có thể trùng ngẫu nhiên) | `systemctl --user list-timers` xem giờ chạy thật; không phải lỗi, chỉ là trùng xác suất thấp |
 | `site trả 502/530` | cloudflared chết hoặc container down | `systemctl --user status cloudflared-hindsight` → `bin/hs ps` |
 | Backup R2 fail với `CreateBucket 403` | thiếu `RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true`, hoặc token R2 sai scope | xem §5 |
+| `backup-r2.sh`/`restore-db.sh` báo "dump temp directory ... does not exist or is not writable" / "... is missing or not writable" | `TMPDIR`/`HINDSIGHT_BACKUP_TMPDIR` trỏ tới thư mục không tồn tại hoặc không ghi được (set tay thì script **không** tự `mkdir -p`, kể cả khi parent ghi được) | tự tạo thư mục đó trước (`mkdir -p` + quyền ghi), hoặc bỏ biến override để dùng mặc định `backups/tmp` — chỉ mặc định này mới tự tạo (xem §5) |
+| `backup-r2.sh daily/weekly/monthly` báo "... it is XhYm old (limit: Yh) — the 6h tier looks broken" | tầng `6h` đã ngừng tạo bản mới lâu hơn `HINDSIGHT_BACKUP_STALE_HOURS` (mặc định 18h, so theo giây) | bản cũ đã được copy sang tầng đích rồi — không mất gì; tra tại sao `6h` ngừng (khoá `.ops.lock` kẹt, hết quota `/tmp` cũ, systemd timer không chạy — xem §5/§8b) rồi để `6h` chạy lại bình thường |
+| `backup-r2.sh daily/weekly/monthly` báo "... has a timestamp ... in the future" | đồng hồ hệ thống tạo bản `6h` lệch so với đồng hồ máy chạy promote (lệch quá 5 phút) | đồng bộ giờ hệ thống (NTP) trên cả hai máy; không phải lỗi dump |
+| `backup-r2.sh daily/weekly/monthly` báo "invalid HINDSIGHT_BACKUP_STALE_HOURS" | biến này bị set rỗng, không phải số, ≤ 0, hoặc > 8760 (1 năm) — set rỗng (`HINDSIGHT_BACKUP_STALE_HOURS=`) **không** được coi là "chưa set" | bỏ hẳn biến (unset) để dùng mặc định 18h, hoặc set một số nguyên trong khoảng 1-8760 |
 | Timer không chạy sau khi SSH logout | chưa `loginctl enable-linger` | `bin/install-systemd.sh` tự kiểm tra, báo lỗi rõ nếu cần `sudo` làm thay |
 | Diễn tập restore fail "table missing/empty" | xem §7 "Đọc kết quả thế nào" | |
 | `check-upstream.sh` không gửi Telegram | `ops-notify` chưa cài hoặc gửi lỗi | cài từ Setup-Omnigent RUNBOOK §8, chạy `~/.local/bin/ops-notify --test`, xem `journalctl --user -u hindsight-upgrade-check` |

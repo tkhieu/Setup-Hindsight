@@ -110,13 +110,18 @@ case "$SOURCE" in
 esac
 
 # ---- 1. fetch to a temp file (always cleaned up) --------------------------
-TMP="$(mktemp)"
+# Traps installed FIRST, before anything that touches the filesystem (the
+# dump-tmp dir resolution, the stale sweep, mktemp itself) -- every
+# variable do_cleanup_restore touches is initialised below so cleanup is
+# safe under `set -u` however early a signal lands, including before TMP
+# is ever assigned a real path.
+TMP=""
 TRIAL_DB=""
 TRIAL_CREATED=0
 DRILL_CID=""
-# shellcheck disable=SC2329  # invoked by the EXIT trap
-cleanup_restore() {
-  local status=$?
+# shellcheck disable=SC2329  # invoked by the EXIT trap (and the signal traps below)
+do_cleanup_restore() {  # do_cleanup_restore <incoming-status> -- returns the (possibly escalated) status
+  local status="$1"
   if [ -n "$DRILL_CID" ]; then
     docker rm -f "$DRILL_CID" >/dev/null 2>&1 || echo "WARNING: could not remove drill-full container $DRILL_CID — remove it manually: docker rm -f $DRILL_CID" >&2
   fi
@@ -126,7 +131,7 @@ cleanup_restore() {
       status=1
     fi
   fi
-  if ! rm -f "$TMP"; then
+  if [ -n "$TMP" ] && ! rm -f "$TMP"; then
     echo "ERROR: removing temporary dump $TMP failed" >&2
     status=1
   fi
@@ -134,9 +139,50 @@ cleanup_restore() {
     echo
     echo "Drill OK — $TRIAL_DB dropped."
   fi
-  exit "$status"
+  return "$status"
+}
+cleanup_restore() {
+  local status=$?
+  do_cleanup_restore "$status"
+  exit "$?"
 }
 trap cleanup_restore EXIT
+
+# TERM/INT/HUP are trapped explicitly, not left to bash's untrapped-signal
+# default, so cleanup (dropping TRIAL_DB, removing the drill-full
+# container, removing TMP) is guaranteed regardless of shell/version
+# quirks, and — critically — so execution never resumes past the
+# interruption point: this covers the `timeout`-wrapped path from
+# bin/upgrade.sh's auto-rollback and systemd's TimeoutStartSec exactly as
+# it covers a plain signal. SIGKILL can't be trapped at all: TMP's own
+# leftover from a SIGKILL'd run (including the sliver between mktemp
+# creating its file and the shell capturing its name below) is what
+# sweep_stale_dump_tmp (right after DUMP_DIR is resolved) cleans up on the
+# NEXT run -- but that sweep only ever removes dump-shaped temp files, so
+# TRIAL_DB/DRILL_CID from a SIGKILL'd run are NOT touched by it and remain
+# a pre-existing gap this change does not newly introduce or attempt to
+# close.
+on_restore_signal() {  # on_restore_signal <TERM|INT|HUP>
+  local sig="$1" code
+  trap - EXIT INT TERM HUP
+  case "$sig" in
+    TERM) code=143 ;;
+    INT) code=130 ;;
+    *) code=129 ;;
+  esac
+  echo "ERROR: restore-db.sh interrupted by SIG$sig — dropping any trial database/drill-full container and removing the temp dump now." >&2
+  do_cleanup_restore "$code"
+  exit "$?"
+}
+trap 'on_restore_signal TERM' TERM
+trap 'on_restore_signal INT' INT
+trap 'on_restore_signal HUP' HUP
+
+DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
+DUMP_TMP_NAME_PREFIX="$(dump_tmp_name_prefix "$CONFIG_DIR")" || exit 1
+sweep_stale_dump_tmp "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX"
+TMP="$(mktemp "$(dump_tmp_mktemp_template "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX")")"
+chmod 600 "$TMP"
 
 if [ -n "$R2_KEY" ]; then
   say "Fetching r2:$R2_BUCKET/$R2_KEY"
