@@ -285,7 +285,7 @@ sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
 # bounded by the number of DISTINCT tables that have at least one index,
 # never by dump size or by how long any one line is: every byte of a
 # `COPY ... FROM stdin;` block's data (up to its own `\.` terminator) and
-# every dollar-quoted function/procedure body (up to its OWN matching
+# every dollar-quoted function/procedure/DO body (up to its OWN matching
 # `$tag$`/`$$` terminator -- pg_dump always closes what it opened with the
 # identical tag) is skipped outright, never evaluated against the
 # DDL/COPY patterns below -- so a free-text data row or a function body
@@ -293,6 +293,17 @@ sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
 # `COPY ... FROM stdin;` is never counted as one. Hindsight stores
 # arbitrary free text in memory_units, so this is reachable, not
 # theoretical.
+#
+# A dollar-quote OPENING tag is only ever looked for on a line belonging
+# to a statement that can actually carry one -- CREATE [OR REPLACE]
+# FUNCTION/PROCEDURE or DO -- never on an arbitrary line. Without that
+# restriction, a line like a CREATE INDEX's own WHERE/DEFAULT expression
+# containing a literal "$$" inside an ordinary single-quoted string (e.g.
+# `WHERE (bank = 'x$$y'::text)`) would be misread as OPENING a dollar-
+# quoted block, silently swallowing every statement after it as "inside
+# the body" until some unrelated line happened to contain the same "$$"
+# again -- a real, reproduced under-count, not theoretical (the live
+# schema has 241 real function bodies, so this path is exercised often).
 #
 # The table an index belongs to is found by walking its CREATE INDEX line
 # character-by-character from the start -- CREATE, optional UNIQUE,
@@ -315,7 +326,7 @@ count_dump_lock_objects() {  # count_dump_lock_objects <dump-file>
   # is exactly the "silently becomes 0 objects, ok" failure mode this
   # function exists to avoid.
   out="$(set -o pipefail; gunzip -c "$dump" 2>/dev/null | awk '
-    BEGIN { needed = 0; in_copy = 0; dollartag = "" }
+    BEGIN { needed = 0; in_copy = 0; dollartag = ""; can_dollarquote = 0 }
 
     function parse_ident(line, start,    i, n, ch, out) {
       n = length(line)
@@ -382,22 +393,41 @@ count_dump_lock_objects() {  # count_dump_lock_objects <dump-file>
         next
       }
       if (dollartag != "") {
-        if (index(line, dollartag) > 0) dollartag = ""
+        if (index(line, dollartag) > 0) { dollartag = ""; can_dollarquote = 0 }
         next
       }
 
-      if (match(line, /\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$/)) {
-        tagtxt = substr(line, RSTART, RLENGTH)
-        cnt = 0
-        rest = line
-        while ((p = index(rest, tagtxt)) > 0) {
-          cnt++
-          rest = substr(rest, p + length(tagtxt))
+      # Dollar-quote tags are only recognised on a line belonging to a
+      # statement that can actually CARRY a dollar-quoted body (CREATE
+      # [OR REPLACE] FUNCTION/PROCEDURE, DO) -- never on an arbitrary
+      # line like a CREATE INDEX whose WHERE/DEFAULT expression merely
+      # contains a literal "$$" inside a single-quoted string (e.g.
+      # `WHERE (bank = '"'"'x$$y'"'"'::text)`), which would otherwise be
+      # misread as OPENING a dollar-quoted block and silently swallow
+      # every statement after it until an unrelated "$$" happened to
+      # close it. can_dollarquote stays set across the (possibly
+      # multi-line) function/procedure/DO header until either a real
+      # dollar-quoted body opens (cleared when it later closes, above)
+      # or the statement ends with a bare `;` without ever opening one
+      # (a body-less C-language function, or a single-line statement).
+      if (!can_dollarquote && line ~ /^(CREATE( OR REPLACE)? (FUNCTION|PROCEDURE) |DO )/) {
+        can_dollarquote = 1
+      }
+      if (can_dollarquote) {
+        if (match(line, /\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$/)) {
+          tagtxt = substr(line, RSTART, RLENGTH)
+          cnt = 0
+          rest = line
+          while ((p = index(rest, tagtxt)) > 0) {
+            cnt++
+            rest = substr(rest, p + length(tagtxt))
+          }
+          if (cnt % 2 == 1) {
+            dollartag = tagtxt
+            next
+          }
         }
-        if (cnt % 2 == 1) {
-          dollartag = tagtxt
-          next
-        }
+        if (line ~ /;[ \t]*$/) can_dollarquote = 0
       }
 
       if (line ~ /^COPY .*FROM stdin;$/) {

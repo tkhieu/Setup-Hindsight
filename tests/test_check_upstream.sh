@@ -152,6 +152,36 @@ if run >"$T/no-rollback.out" 2>&1; then echo 'expected upgrade failure'; exit 1;
 grep -q 'ops-notify failed' "$T/no-rollback.out"
 unset NOTIFY_FAIL UPGRADE_RC UPGRADE_MARKER
 reset_logs
+# upgrade.sh exit 4: its own lock-table-capacity preflight refused (or
+# could not read the db) BEFORE touching anything -- nothing was pulled,
+# stopped, or dumped. Must NOT be reported like exit 2/3 (no "rolled
+# back", no "verified healthy", no "manual action needed now"): a
+# distinct, accurate "blocked" notice naming the real reason.
+UPGRADE_RC=4 UPGRADE_MARKER='ERROR: the CURRENT database already has ~3065 tables/indexes/sequences/constraints, combined ~5967, more than half of max_locks_per_transaction (64) x (max_connections (100) + max_prepared_transactions (0)) = 6400 lock-table slots.'
+export UPGRADE_RC UPGRADE_MARKER
+if run >"$T/preflight-blocked.out" 2>&1; then echo 'expected upgrade failure'; exit 1; fi
+assert_notice warn 'Hindsight 1.1.1 available but auto-upgrade blocked (lock-table capacity)'
+grep -Fq 'ERROR: the CURRENT database already has ~3065' "$NOTIFY_STDIN"
+if grep -qi 'manual action needed\|automatically rolled back\|VERIFIED\|VERIFY' "$NOTIFY_STDIN"; then
+  echo 'preflight-blocked outcome wrongly claimed a verified/rollback/manual-action state'
+  cat "$NOTIFY_STDIN"
+  exit 1
+fi
+reset_logs
+# Same exit code, but the preflight could not even READ the database
+# (distinct reason text) -- still the same accurate "blocked" notice.
+# Embedded quotes here are literal data (the real error message), never
+# re-parsed: the fake upgrade.sh below only printf's this value and the
+# test only greps it, it is never eval'd.
+# shellcheck disable=SC2089,SC2090
+UPGRADE_MARKER="ERROR: could not read the live object count from db (got '')"
+# shellcheck disable=SC2090
+export UPGRADE_MARKER
+if run >"$T/preflight-unreadable.out" 2>&1; then echo 'expected upgrade failure'; exit 1; fi
+assert_notice warn 'Hindsight 1.1.1 available but auto-upgrade blocked (lock-table capacity)'
+grep -Fq 'ERROR: could not read the live object count from db' "$NOTIFY_STDIN"
+unset UPGRADE_RC UPGRADE_MARKER
+reset_logs
 # Repo safety gate sends a warning; no upgrade is attempted.
 printf x > "$T/repo/dirty"
 if run >"$T/dirty.out" 2>&1; then echo 'expected dirty repo failure'; exit 1; fi

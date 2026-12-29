@@ -116,4 +116,67 @@ if out_e="$(bash -c ". '$SS/bin/lib/dump.sh'; count_dump_lock_objects '$T/corrup
 fi
 echo "ok - a gunzip/parse failure returns nonzero rather than silently reading as zero objects"
 
+# ============================================================================
+# F. A literal "$$" inside an ORDINARY single-quoted string on a CREATE
+#    INDEX line (not a function/procedure/DO statement) must never be
+#    read as opening a dollar-quoted body -- it previously swallowed
+#    every statement after it as "inside the body" until an unrelated
+#    line happened to contain "$$" again.
+# ============================================================================
+{
+  echo "CREATE TABLE public.t (id bigint);"
+  echo "CREATE INDEX a ON public.t USING btree (id) WHERE (bank = 'x\$\$y'::text);"
+  echo "CREATE INDEX b ON public.t USING btree (id);"
+  echo "CREATE INDEX c ON public.t USING btree (id);"
+  echo "CREATE INDEX d ON public.t USING btree (id);"
+  echo "CREATE INDEX e ON public.t USING btree (id);"
+  echo "CREATE INDEX f ON public.t USING btree (id);"
+} > "$T/f.sql"
+gzip -c "$T/f.sql" > "$T/f.sql.gz"
+# needed = 1 table + 6 indexes = 7; busiest = 6, all on public.t.
+assert_counts "a literal \$\$ inside a single-quoted CREATE INDEX literal never opens a dollar-quoted body" "$T/f.sql.gz" 7 6
+
+# ============================================================================
+# G. A real, named-tag ($func$) dollar-quoted function body: a column-0
+#    line inside it that reads exactly like "CREATE INDEX ..." must still
+#    be skipped, the closing tag followed by OTHER TEXT on the same line
+#    must still be recognised, and real CREATE INDEX statements AFTER the
+#    function must still be counted (the live schema has 241 real
+#    function bodies, so this path is exercised often, not theoretical).
+# ============================================================================
+{
+  echo "CREATE TABLE t2 (id bigint);"
+  echo "CREATE FUNCTION public.f(a integer) RETURNS integer"
+  echo "    LANGUAGE plpgsql"
+  echo "    AS \$func\$"
+  echo "BEGIN"
+  echo "CREATE INDEX evil ON t2 USING btree (id);"
+  echo "    RETURN a;"
+  echo "END;"
+  echo "\$func\$ LANGUAGE plpgsql IMMUTABLE;"
+  echo "CREATE INDEX real1 ON t2 USING btree (id);"
+  echo "CREATE INDEX real2 ON t2 USING btree (id);"
+} > "$T/g.sql"
+gzip -c "$T/g.sql" > "$T/g.sql.gz"
+# needed = 1 table + 2 real indexes = 3 (the function itself and the fake
+# column-0 "CREATE INDEX evil" inside its body are never counted);
+# busiest = 2, both real indexes on t2.
+assert_counts "a real function body's fake column-0 CREATE INDEX is skipped; a same-line closing tag with trailing text still closes it" "$T/g.sql.gz" 3 2
+
+# ============================================================================
+# H. Regression check: a bare $$ (untagged) dollar-quoted function body
+#    still opens and closes correctly under the new can_dollarquote gate.
+# ============================================================================
+{
+  echo "CREATE TABLE t3 (id bigint);"
+  echo "CREATE FUNCTION public.g() RETURNS void LANGUAGE plpgsql AS \$\$"
+  echo "BEGIN"
+  echo "    PERFORM 1;"
+  echo "END;"
+  echo "\$\$;"
+  echo "CREATE INDEX ix_t3 ON t3 USING btree (id);"
+} > "$T/h.sql"
+gzip -c "$T/h.sql" > "$T/h.sql.gz"
+assert_counts "a bare \$\$ dollar-quoted function body still opens and closes correctly" "$T/h.sql.gz" 2 1
+
 echo "ok"

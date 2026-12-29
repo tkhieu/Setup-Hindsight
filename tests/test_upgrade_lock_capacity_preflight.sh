@@ -86,7 +86,7 @@ rc1=$?
 set -e
 cd "$HERE"
 
-[ "$rc1" -eq 1 ] || { echo "$out1"; echo "FAIL: expected upgrade.sh to refuse (exit 1) when the live catalog already exceeds the threshold, got $rc1"; exit 1; }
+[ "$rc1" -eq 4 ] || { echo "$out1"; echo "FAIL: expected upgrade.sh to refuse (exit 4 -- nothing touched, distinct from the 2/3 recovery-outcome codes) when the live catalog already exceeds the threshold, got $rc1"; exit 1; }
 printf '%s\n' "$out1" | grep -qi "max_locks_per_transaction" || { echo "$out1"; echo "FAIL: refusal message does not name max_locks_per_transaction"; exit 1; }
 grep -qE '^pull( |$)' "$T1/hs.log" && { echo "FAIL: 'hs pull' was called -- the preflight must refuse before touching anything:"; cat "$T1/hs.log"; exit 1; }
 grep -qE '^stop( |$)' "$T1/hs.log" && { echo "FAIL: 'hs stop' was called -- the preflight must refuse before touching anything:"; cat "$T1/hs.log"; exit 1; }
@@ -140,3 +140,32 @@ cd "$HERE"
 rm -rf "$T3"
 trap - EXIT
 echo "ok - an empty live catalog (needed=0) skips the GUC-dependent assessment entirely and proceeds"
+
+# ============================================================================
+# 4. The preflight itself cannot read the live catalog (the object-count
+#    query returns garbage/empty) -- must refuse with the SAME exit 4 as
+#    an over-capacity refusal (nothing touched either way), not a bare
+#    exit 1 indistinguishable from any other failure.
+# ============================================================================
+T4="$(mktemp -d)"
+trap 'rm -rf "$T4"' EXIT
+setup_common "$T4"
+: > "$T4/hs.log"
+make_fake_hs "$T4" "" 0 64 100 0
+
+cd "$T4"
+set +e
+out4="$(PATH="$T4/bin:$PATH" ./bin/upgrade.sh --yes 1.1.1 </dev/null 2>&1)"
+rc4=$?
+set -e
+cd "$HERE"
+
+[ "$rc4" -eq 4 ] || { echo "$out4"; echo "FAIL: expected upgrade.sh to exit 4 when the live object count cannot be read, got $rc4"; exit 1; }
+printf '%s\n' "$out4" | grep -qi "ERROR: could not read the live object count" || { echo "$out4"; echo "FAIL: unreadable-catalog refusal message missing"; exit 1; }
+grep -qE '^pull( |$)' "$T4/hs.log" && { echo "FAIL: 'hs pull' was called -- an unreadable catalog must refuse before touching anything:"; cat "$T4/hs.log"; exit 1; }
+grep -qE '^stop( |$)' "$T4/hs.log" && { echo "FAIL: 'hs stop' was called -- an unreadable catalog must refuse before touching anything:"; cat "$T4/hs.log"; exit 1; }
+grep -q '^HINDSIGHT_VERSION=1.1.0$' "$T4/version.env" || { echo "FAIL: version.env must be unchanged"; exit 1; }
+
+rm -rf "$T4"
+trap - EXIT
+echo "ok - upgrade.sh exits 4 (not a bare 1) when the preflight cannot read the live catalog, before pulling or stopping anything"

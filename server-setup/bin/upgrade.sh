@@ -39,6 +39,19 @@
 #                   by $HINDSIGHT_SMOKE_TIMEOUT (default 600s). A smoke
 #                   failure OR timeout is treated the same as a failed
 #                   /health wait (triggers --auto-rollback if given).
+#
+# Exit code 4 is distinct from everything above: the lock-table-capacity
+# preflight (against the LIVE database, before pulling/stopping/backing up
+# ANYTHING -- see its own comment below) either refused outright, or could
+# not even read the database to check. Either way nothing was touched at
+# all -- not pulled, not stopped, no dump taken, version.env unchanged --
+# so this is never a "recovery" outcome (2/3 above both mean something WAS
+# touched and is being reported as recovered or not): there is nothing to
+# recover from, and nothing was or needed to be verified healthy. A
+# caller must not treat 4 like 3's "unknown/bad state, manual action
+# needed now" -- see the log for the exact reason and act on docs/
+# PLAYBOOK.md §6 "Lock-table capacity" instead (raise
+# max_locks_per_transaction and recreate db, or fix the db connection).
 set -euo pipefail
 
 CONFIG_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
@@ -120,30 +133,43 @@ ask() { read -r -p "$1 [y/N] " a; [ "$a" = y ] || [ "$a" = Y ]; }
 
 # ---- lock-table capacity preflight -- BEFORE pulling, stopping hindsight,
 # or taking any backup; a pure read-only check against the LIVE catalog,
-# not a dump (there is no dump yet at this point). upgrade.sh itself never
-# recreates `db` -- only `hindsight` is stopped/started by this script;
-# `hs up -d` at 6/7 below only recreates a container whose ACTUAL config
-# has drifted from compose.yaml's CURRENT desired state, and db's own
-# config does not change across an upgrade unless an operator separately
-# ran docs/PLAYBOOK.md §6's own db-recreate step -- so whatever
-# max_locks_per_transaction db is running RIGHT NOW is what it will still
-# be running for this entire upgrade, including any rollback. Checking the
-# live catalog's current object count against that setting is therefore
-# equivalent to checking what a fresh dump of it would need: refusing
-# here, before anything is touched, means an upgrade never gets partway
-# through (hindsight stopped, version.env bumped) only to discover this
-# same refusal INSIDE a rollback with hindsight already down (see
-# do_auto_rollback's own --lock-capacity-warn-only below for why that
-# path, in turn, does not refuse on this estimate alone).
+# not a dump (there is no dump yet at this point).
+#
+# `hs up -d` at 6/7 below runs with NO service argument, i.e. the WHOLE
+# compose project -- it CAN and does recreate `db` too, not just
+# `hindsight`, if `db`'s own actual running config has drifted from
+# compose.yaml's current desired state (docker compose recreates any
+# service whose config changed, regardless of which service the operator
+# meant to update). This preflight still holds despite that, because a
+# routine PATCH-version upgrade only ever changes version.env, which only
+# affects the `hindsight`/`chatgpt-volume-init` services' image tags --
+# `db`'s own compose definition is untouched by it. Drift in `db`'s config
+# only exists if an operator separately edited compose.yaml's db service
+# (e.g. docs/PLAYBOOK.md §6's own db-recreate step) and has not yet
+# applied it; step 6/7's blanket `hs up -d` would then pick that drift up
+# as an incidental side effect of THIS upgrade. That is a pre-existing,
+# general compose-drift risk this preflight does not newly introduce or
+# attempt to close -- and it only matters in the direction of capacity
+# getting WORSE mid-upgrade than what was just checked (an operator
+# lowering max_locks_per_transaction in compose.yaml without applying it
+# first), which is an unusual, deliberate action to take mid-flight, not
+# the normal case this preflight is guarding against. Checking the live
+# catalog's current object count against the CURRENTLY RUNNING setting is
+# otherwise equivalent to checking what a fresh dump of it would need:
+# refusing here, before anything is touched, means an upgrade never gets
+# partway through (hindsight stopped, version.env bumped) only to
+# discover this same refusal INSIDE a rollback with hindsight already
+# down (see do_auto_rollback's own --lock-capacity-warn-only below for
+# why that path, in turn, does not refuse on this estimate alone).
 say "Checking lock-table capacity against the current database"
 db_user="${HINDSIGHT_DB_USER:-hindsight_user}"
 db_name="${HINDSIGHT_DB_NAME:-hindsight_db}"
-live_counts="$(live_lock_counts "$HS" "$db_user" "$db_name")" || exit 1
+live_counts="$(live_lock_counts "$HS" "$db_user" "$db_name")" || exit 4
 read -r live_needed live_busiest <<EOF
 $live_counts
 EOF
 if [ "$live_needed" -gt 0 ]; then
-  assess="$(lock_capacity_assess "$HS" "$db_user" "$live_needed" "$live_busiest")" || exit 1
+  assess="$(lock_capacity_assess "$HS" "$db_user" "$live_needed" "$live_busiest")" || exit 4
   read -r lc_capacity lc_required lc_mlpt lc_maxconn lc_maxprep <<EOF
 $assess
 EOF
@@ -163,7 +189,7 @@ this partway through an upgrade or a rollback.
 Raise max_locks_per_transaction in compose.yaml (db service), then
 recreate the db container (bin/hs up -d db) and retry.
 MSG
-    exit 1
+    exit 4
   fi
 fi
 echo "    ok"

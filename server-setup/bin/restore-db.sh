@@ -248,8 +248,12 @@ if [ -n "$R2_KEY" ]; then
   # cleanup ever removes its .partial file, if a signal arrives while this
   # is still in flight. Reset to "" right after this wait returns normally
   # so that later cleanup (now or on a clean exit) has nothing left to
-  # kill or wait for.
-  ( umask 077; "$RCLONE" copyto "r2:$R2_BUCKET/$R2_KEY" "$TMP" ) &
+  # kill or wait for. `exec` replaces the subshell with rclone itself, so
+  # $! is guaranteed to be rclone's own PID, not a wrapper shell's -- it
+  # already worked without this because bash optimises away the subshell
+  # for a single trailing command, but that is an implementation detail,
+  # not a guarantee.
+  ( umask 077; exec "$RCLONE" copyto "r2:$R2_BUCKET/$R2_KEY" "$TMP" ) &
   RCLONE_PID=$!
   rclone_rc=0
   wait "$RCLONE_PID" || rclone_rc=$?

@@ -230,6 +230,7 @@ if [ "$cmp" = patch ]; then
     echo "[dry-run] on success: commit+push server-setup/version.env, send notification 'Hindsight auto-upgraded to $ver'"
     echo "[dry-run] on a VERIFIED failed-and-recovered outcome (exit 2): notify 'Hindsight auto-upgrade to $ver failed (rolled back)' (pre-upgrade dump taken), '...failed before changing anything (restarted OK)' (stopped, no dump), or '...not applied; old version verified running' (image pull failed, stack untouched)"
     echo "[dry-run] on a failed-and-UNVERIFIED outcome (exit 3): send the matching '...manual action needed' error notification instead (rollback failed / restart not verified / untouched old version not verified)"
+    echo "[dry-run] on a preflight outcome (exit 4): nothing was ever touched (not pulled, not stopped, no dump) -- notify 'Hindsight $ver available but auto-upgrade blocked (lock-table capacity)' with the exact reason and the fix, never a 'manual action needed'/'rolled back' message"
     echo "[dry-run] after a healthy upgrade: if git commit fails, notify 'Hindsight auto-upgraded to $ver but version.env commit failed'; if only the push fails, notify '...but version.env push failed'"
     exit 0
   fi
@@ -371,12 +372,41 @@ See journalctl --user -u hindsight-upgrade-check for this outcome."
       notify warn "$title" "$body" || true
       exit 1
       ;;
+    4)
+      # upgrade.sh's lock-table-capacity preflight (against the LIVE
+      # database, BEFORE pulling, stopping hindsight, or taking any
+      # backup) either refused outright, or could not even read the
+      # database to check -- either way NOTHING was touched: hindsight
+      # was never stopped, no dump was taken, version.env is unchanged.
+      # This must never be reported like exit 2/3 above (both of which
+      # mean something WAS touched and is being reported as recovered or
+      # not) -- there is nothing to recover from and nothing needed
+      # verifying, so never claim the stack was "verified healthy" here.
+      # The exact reason (refusal detail, or which GUC/query could not be
+      # read) is upgrade.sh's own last "ERROR:" line.
+      reason="$(grep -E '^ERROR:' "$LOG" | tail -1)"
+      echo "upgrade.sh's lock-table-capacity preflight failed before touching anything (exit 4) -- nothing was changed, no rollback needed or attempted." >&2
+      title="Hindsight $ver available but auto-upgrade blocked (lock-table capacity)"
+      body="Patch release $ver is available (current: $CUR), but the automatic upgrade's own PRE-FLIGHT check against the live database failed before touching anything — hindsight was never stopped, no dump was taken, version.env is unchanged, and nothing needs to be rolled back.
+
+Reason: ${reason:-see journalctl --user -u hindsight-upgrade-check for the exact error}
+
+Action: raise max_locks_per_transaction in compose.yaml (db service) and recreate the db container (bin/hs up -d db), or fix whatever kept the preflight from reading the database, then retry — see docs/PLAYBOOK.md §6 \"Lock-table capacity\".
+
+Release: $html_url
+
+See journalctl --user -u hindsight-upgrade-check for this outcome."
+      rm -f "$LOG"
+      notify warn "$title" "$body" || true
+      exit 1
+      ;;
     *)
       # Anything else (3 = the verified-recovery check ITSELF failed, or
-      # any unexpected code) is treated as the worst case on purpose:
-      # hindsight's actual state is unknown/bad and needs a human NOW. Same
-      # three-way split as exit 2 above (dump present / RECOVERY_KIND
-      # untouched / RECOVERY_KIND restarted) decides which manual-recovery
+      # any unexpected code OTHER than the already-handled 0/2/4) is
+      # treated as the worst case on purpose: hindsight's actual state is
+      # unknown/bad and needs a human NOW. Same three-way split as exit 2
+      # above (dump present / RECOVERY_KIND untouched / RECOVERY_KIND
+      # restarted) decides which manual-recovery
       # text applies.
       pre_dump="$(grep -o 'pre-upgrade dump.*: .*' "$LOG" | tail -1 | sed 's/.*: //')" || true
       echo "upgrade.sh failed and the recovery could not be VERIFIED (exit $upgrade_rc) — manual action needed now." >&2
