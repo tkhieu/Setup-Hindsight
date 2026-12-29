@@ -71,9 +71,34 @@ Server mặc định bật audit logging (`HINDSIGHT_API_AUDIT_LOG_ENABLED=true`
 trong `base.env`), ghi lại request + response body của các thao tác ghi
 (retain/recall/reflect, đổi config bank, v.v.) vào bảng `audit_log`. Vì
 chứa cả nội dung request/response, bảng này phình theo lượng dùng — cùng
-Postgres được backup lên R2 (mục 5), nên retention được chặn ở 90 ngày
-(`HINDSIGHT_API_AUDIT_LOG_RETENTION_DAYS=90`) thay vì giữ vĩnh viễn; dọn
-dẹp tự động mỗi giờ.
+Postgres được backup lên R2 (mục 5), nên retention được chặn ở 14 ngày
+(`HINDSIGHT_API_AUDIT_LOG_RETENTION_DAYS=14`) thay vì giữ vĩnh viễn.
+
+Áp dụng thay đổi retention trên server (chạy từ `~/hindsight/server-setup`):
+
+1. Kết thúc điều tra đợt `batch_retain` ngày 7–11/12 trước: các dòng audit cũ
+   là bằng chứng và sẽ bị xoá khi retention mới có hiệu lực.
+2. Tạo backup mới bằng `bin/backup.sh pre-audit-retention` và xác nhận script
+   báo `Backup done` cùng đường dẫn dump. Script kiểm tra cấu trúc và gzip
+   trước khi công bố dump; xem mục 5. Chạy thêm `bin/backup-r2.sh 6h` nếu cần
+   bản ngoài server và xác nhận dòng `done` sau upload.
+3. Sau khi PR được merge, chạy `git pull --ff-only`, rồi
+   `bin/hs up -d --no-deps --force-recreate hindsight` để nạp `base.env` mới.
+   Recreate chỉ container `hindsight`, gây gián đoạn API/UI ngắn; sau đó chạy
+   `bin/hs ready` và xem `bin/hs ps`.
+4. Kiểm tra dòng audit cũ nhất bằng truy vấn chỉ đọc (nếu bảng trống, kết quả
+   là `NULL`):
+
+   ```sh
+   bin/hs exec -T db psql -U hindsight_user -d hindsight_db \
+     -c 'SELECT MIN(started_at) AS oldest_audit_row FROM audit_log;'
+   ```
+
+   Chạy lại để xác nhận dòng cũ nhất không còn quá 14 ngày; thời điểm và tần
+   suất sweep của Hindsight 1.3.3 chưa được xác minh từ source upstream.
+
+Xoá audit row là vĩnh viễn trừ khi khôi phục từ backup. Dump về sau nhỏ đi,
+nhưng xoá row không trả dung lượng đĩa đã cấp phát về cho OS.
 
 Xem log:
 
