@@ -1,11 +1,18 @@
 #!/bin/sh
 # A dump fetched from R2 must be 0600 throughout, including the file
 # rclone's local backend actually renames into place -- confirmed
-# empirically against the pinned rclone build: its local backend writes a
-# SEPARATE "$TMP.<suffix>.partial" file (mode set by ITS OWN umask, not
-# $TMP's pre-existing mode) and renames that OVER $TMP on success, which
-# resets $TMP's own permission bits too. restore-db.sh must re-assert 600
-# on $TMP right after the fetch, not just before it.
+# empirically against the pinned rclone build (see also the manual
+# throttled-transfer check noted in the PR): its local backend writes a
+# SEPARATE "$TMP.<suffix>.partial" file whose mode comes from the
+# FETCHING PROCESS's own umask at creation time, not $TMP's pre-existing
+# mode, and renames that OVER $TMP on success, which resets $TMP's own
+# permission bits too. restore-db.sh must run the fetch itself under a
+# scoped `umask 077` so the partial is 0600 from the moment rclone
+# creates it, not just re-chmod the FINAL file after the fact -- the fake
+# rclone below creates its own partial under whatever umask is ambient
+# when IT runs (same as the real one does), instead of hardcoding a mode,
+# so this test actually exercises that scoping, not just the backstop
+# chmod on the final file.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -76,9 +83,16 @@ SQL
 gzip -c "$TMP/fixture-dump.sql" > "$TMP/fixture-dump.sql.gz"
 
 # fake rclone: reproduces the REAL local-backend behavior this fix guards
-# against -- writes a SEPARATE "<dst>.<suffix>.partial" file at mode 644
-# (regardless of any umask active here) and renames it OVER <dst>, so
-# <dst> itself ends up 644 unless restore-db.sh re-chmods it afterward.
+# against -- writes a SEPARATE "<dst>.<suffix>.partial" file whose mode
+# comes from WHATEVER UMASK IS AMBIENT when this fake itself runs (just
+# `cp`, no explicit chmod -- same as the real local backend) and renames
+# it OVER <dst>, so both the partial and (unless restore-db.sh re-chmods
+# it) the final <dst> end up however that ambient umask left them. Logs
+# the partial's own mode right after creation, before the rename, so the
+# test can tell whether restore-db.sh actually scoped `umask 077` around
+# this call -- not just whether the FINAL file got re-chmodded afterward.
+PARTIAL_MODE_LOG="$TMP/partial-mode.log"
+: > "$PARTIAL_MODE_LOG"
 cat > "$TMP/fake-rclone" <<EOF
 #!/bin/sh
 cmd="\$1"; shift
@@ -88,7 +102,7 @@ case "\$cmd" in
     src="\$1"; dst="\$2"
     partial="\$dst.a1b2c3d4.partial"
     cp "$TMP/fixture-dump.sql.gz" "\$partial"
-    chmod 644 "\$partial"
+    stat -c%a "\$partial" >> "$PARTIAL_MODE_LOG"
     mv "\$partial" "\$dst"
     exit 0 ;;
   *) exit 0 ;;
@@ -117,6 +131,9 @@ cd "$TMP"
 PATH="$TMP/fakebin:$PATH" RCLONE_BIN="$TMP/fake-rclone" \
   ./bin/restore-db.sh --drill r2:latest:6h </dev/null >"$TMP/out.log" 2>&1 \
   || { echo "FAIL: drill should succeed"; cat "$TMP/out.log"; exit 1; }
+
+partial_mode="$(sed -n '1p' "$PARTIAL_MODE_LOG")"
+[ "$partial_mode" = "600" ] || { echo "FAIL: rclone's own .partial file was mode $partial_mode at creation (before rename), expected 600 -- the fetch is not actually running under a scoped umask 077"; exit 1; }
 
 mode="$(sed -n '1p' "$MODE_LOG")"
 [ "$mode" = "600" ] || { echo "FAIL: fetched dump was mode $mode right after the R2 fetch, expected 600"; exit 1; }

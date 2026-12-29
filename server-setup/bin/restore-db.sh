@@ -139,13 +139,11 @@ do_cleanup_restore() {  # do_cleanup_restore <incoming-status> -- returns the (p
   # see the fetch step's comment) -- removed on EVERY exit path, not only a
   # clean one, so a fetch interrupted by one of the signals this script
   # traps never leaves it behind for sweep_stale_dump_tmp to find on the
-  # NEXT run. The glob is safe unquoted here (unlike the general sweep in
-  # bin/lib/dump.sh, which globs an unverified directory for files that
-  # might be OURS): $TMP is this run's own just-mktemp'd, uniquely-named
-  # path, so nothing else can match it.
+  # NEXT run. "$TMP" itself is quoted (it can contain a space, e.g. a
+  # TMPDIR override with one) -- only the trailing `.*.partial` is a bare
+  # glob, so word-splitting never touches $TMP's own value.
   if [ -n "$TMP" ]; then
-    # shellcheck disable=SC2086,SC2035  # intentional unquoted glob, see above
-    rm -f $TMP.*.partial || true
+    rm -f -- "$TMP".*.partial || true
   fi
   if [ "$DRILL" = 1 ] && [ "$status" -eq 0 ]; then
     echo
@@ -198,19 +196,21 @@ chmod 600 "$TMP"
 
 if [ -n "$R2_KEY" ]; then
   say "Fetching r2:$R2_BUCKET/$R2_KEY"
-  "$RCLONE" copyto "r2:$R2_BUCKET/$R2_KEY" "$TMP"
   # rclone's local backend does not write $TMP directly: confirmed
   # empirically against the pinned build (rclone-current-linux-*, per
-  # bin/install-systemd.sh; verified on v1.76.1), it writes a SEPARATE file
-  # ("$TMP.<8-char-suffix>.partial", mode 644 or whatever THIS process's
-  # umask yields -- not $TMP's own pre-existing mode) and renames that OVER
-  # $TMP on success. The rename replaces $TMP's permission bits with the
-  # partial file's, so the `chmod 600` above (before the fetch) does NOT
-  # carry through to the final fetched file -- under this script's own
-  # umask it is silently re-exposed as group/world-readable the moment the
-  # fetch finishes, not just during it. Re-asserting 600 here, after the
-  # fetch, is required for the dump to actually stay 0600 throughout, not
-  # just up to the point the fetch starts.
+  # bin/install-systemd.sh; verified on v1.76.1, including watching its
+  # mode mid-transfer under a throttled --bwlimit copy), it writes a
+  # SEPARATE file ("$TMP.<8-char-suffix>.partial") whose mode comes from
+  # THIS PROCESS's umask at the moment rclone creates it -- not $TMP's
+  # pre-existing mode -- and renames that OVER $TMP on success, which
+  # replaces $TMP's own permission bits with the partial file's too. Under
+  # this script's default umask that file (and so, briefly, $TMP itself)
+  # is group/world-readable for the WHOLE transfer, not just a moment.
+  # `umask 077` scoped to just this command (subshell, so the rest of the
+  # script keeps its own umask) makes rclone create the partial file 0600
+  # from the start; the `chmod 600` after is kept as a backstop for the
+  # final file, not a replacement for it.
+  ( umask 077; "$RCLONE" copyto "r2:$R2_BUCKET/$R2_KEY" "$TMP" )
   chmod 600 "$TMP"
 else
   say "Using local file $LOCAL_PATH"
@@ -302,21 +302,48 @@ trial_import_and_check() {
 # (see step 10) -- every CREATE TABLE/INDEX/SEQUENCE and every PRIMARY
 # KEY/UNIQUE constraint the dump creates takes its own lock for the rest
 # of that ONE transaction, never released until it commits or the whole
-# thing rolls back. Measured on a scratch pgvector/pgvector:pg18
-# container at this host's compose.yaml defaults (max_locks_per_transaction
-# 64, max_connections 100): a single-transaction import creating ~14600+
-# such objects on one table fails with the exact error this check guards
-# against; comfortably below that (~7200) it succeeds — see compose.yaml's
-# own comment on db.command for the full numbers. This is a cheap proxy
-# for that real failure, so a dump that is plainly too big for the
-# CURRENTLY CONFIGURED setting is refused with a clear reason before
-# anything is imported, rather than failing deep into (or after) the
-# trial import — or, worse, while the live app is also querying the same
-# tables (see compose.yaml again: a handful of concurrent queries against
-# a table with thousands of indexes can exhaust the same shared lock
-# table on its own, with no restore running at all).
+# thing rolls back.
+#
+# The dump's own object count is NOT the whole story, and checking only
+# that under-refuses: on the real incident this check exists for, the
+# live catalog counted 3065 lock-worthy objects (33 tables, 2 sequences,
+# 2969 non-constraint indexes, 61 constraints) against a nominal capacity
+# of 6400 (max_locks_per_transaction 64 x max_connections 100) -- half of
+# that, 3200, is comfortably above 3065, yet the real restore at exactly
+# that config failed with "out of shared memory". The missing term is the
+# LIVE APP: one live session was observed holding ~2900 locks at once,
+# because Postgres's planner takes an AccessShareLock on EVERY index of a
+# table it plans a query against, not just the one it picks -- so any
+# session touching the dump's busiest table (here, the ~2900-index
+# memory_units) adds roughly that many MORE locks, system-wide, on top of
+# whatever the restore's own transaction is holding. This is modelled as
+# at least one such concurrent session, which is why the check below adds
+# the busiest single table's own index count to the dump's total before
+# comparing against capacity -- not because exactly one session is
+# assumed to run, but because the production incident shows even one is
+# enough, and a static, defensible floor beats sampling pg_locks at one
+# instant (a momentary sample proves nothing about the NEXT moment).
+#
+# Measured with no concurrency modelled (scratch pgvector/pgvector:pg18,
+# max_locks_per_transaction 64, max_connections 100, one transaction):
+# ~7200 cheap objects (empty tables) succeed, ~7400 fail; ~14600+ real
+# partial HNSW indexes on ONE table succeed up to that point, fail just
+# above it -- these two object types do NOT cost the same number of lock
+# slots (roughly double for real indexes), and that gap's exact cause is
+# not verified, so it is not explained further here.
+#
+# The concurrency mechanism this check models WAS reproduced directly:
+# with a real ~2900-index table and K concurrent sessions each holding
+# one open transaction against it (query planned, never committed) while
+# a separate single transaction creates 3000 real partial HNSW indexes on
+# another table -- at max_locks_per_transaction=64, K=9 succeeds, K=10
+# fails with the exact error above (reproduced twice); at 1024, the same
+# scenario still succeeds up to K=95 (near this scratch container's own
+# max_connections=100 ceiling -- no failure boundary found within what
+# that many real connections can even test). See docs/PLAYBOOK.md §6
+# "Lock-table capacity" for the full numbers and reproduction details.
 check_lock_capacity() {  # check_lock_capacity <dump-file>
-  local dump="$1" needed mlpt maxconn maxprep capacity margin_divisor=2 v
+  local dump="$1" needed busiest_table_count required mlpt maxconn maxprep capacity margin_divisor=2 concurrent_sessions=1 v
   # Every top-level CREATE TABLE/INDEX/SEQUENCE statement pg_dump emits
   # starts at column 0 on its own line; a PRIMARY KEY/UNIQUE constraint is
   # instead "ALTER TABLE ONLY ...\n    ADD CONSTRAINT ..." (confirmed
@@ -341,6 +368,17 @@ check_lock_capacity() {  # check_lock_capacity <dump-file>
   # need a reachable db with these exact GUCs) for a dump this trivial.
   [ "$needed" -gt 0 ] || return 0
 
+  # The busiest single table's own index count — a second pass over the
+  # dump, cheap relative to the import itself. Table name is captured from
+  # the text right after " ON ", not by word position, so it matches
+  # whether or not "UNIQUE" is present between CREATE and INDEX. `sort -rn`
+  # on the per-table counts and taking the first line gives the max
+  # without needing a separate max-tracking loop.
+  busiest_table_count="$(gunzip -c "$dump" 2>/dev/null \
+    | sed -nE 's/^CREATE( UNIQUE)? INDEX [^ ]+ ON ([^ ]+).*/\2/p' \
+    | sort | uniq -c | sort -rn | awk 'NR==1{print $1}')"
+  [ -n "$busiest_table_count" ] || busiest_table_count=0
+
   mlpt="$("$HS" exec -T db psql -U "$DB_USER" -d postgres -tAc 'show max_locks_per_transaction' 2>/dev/null | tr -d '[:space:]')"
   maxconn="$("$HS" exec -T db psql -U "$DB_USER" -d postgres -tAc 'show max_connections' 2>/dev/null | tr -d '[:space:]')"
   maxprep="$("$HS" exec -T db psql -U "$DB_USER" -d postgres -tAc 'show max_prepared_transactions' 2>/dev/null | tr -d '[:space:]')"
@@ -357,23 +395,30 @@ check_lock_capacity() {  # check_lock_capacity <dump-file>
     esac
   done
   capacity=$(( mlpt * (maxconn + maxprep) ))
+  # The dump's own transaction (needed) PLUS at least one concurrent live
+  # session querying the busiest table it restores (busiest_table_count) —
+  # see this function's own leading comment for why one session is the
+  # modelled floor, not an upper bound.
+  required=$(( needed + concurrent_sessions * busiest_table_count ))
 
-  # Only half of the nominal capacity is budgeted to THIS dump's own
-  # objects: the other half is headroom for the live app's own concurrent
-  # queries against the restored tables while the restore runs, and for
-  # whatever else is already holding locks on this server. This is
-  # deliberately the plain, documented max_locks_per_transaction x
-  # (max_connections + max_prepared_transactions) formula, not the larger
-  # figure this change's own measurement found Postgres will actually
-  # tolerate in practice (compose.yaml) — the gap between the two IS the
-  # margin, not a reason to shrink it further.
-  if [ "$needed" -gt "$(( capacity / margin_divisor ))" ]; then
+  # Only half of the nominal capacity is budgeted to this required total:
+  # the other half is headroom for whatever ELSE is already holding locks
+  # on this server beyond the one concurrent session already modelled
+  # above. This is deliberately the plain, documented
+  # max_locks_per_transaction x (max_connections + max_prepared_transactions)
+  # formula, not the larger figure this change's own measurement found
+  # Postgres will actually tolerate in practice (compose.yaml) — the gap
+  # between the two IS the margin, not a reason to shrink it further.
+  if [ "$required" -gt "$(( capacity / margin_divisor ))" ]; then
     cat >&2 <<MSG
-ERROR: this dump creates ~$needed tables/indexes/sequences/constraints —
-more than half of max_locks_per_transaction ($mlpt) x (max_connections
-($maxconn) + max_prepared_transactions ($maxprep)) = $capacity lock-table
-slots. Importing it in one transaction (required for restore atomicity —
-see this script's own comment on -1 below) risks "out of shared memory" /
+ERROR: this dump creates ~$needed tables/indexes/sequences/constraints,
+with its busiest single table alone needing ~$busiest_table_count of
+those (a concurrent query against it during restore would lock that many
+more, system-wide) — a combined ~$required, more than half of
+max_locks_per_transaction ($mlpt) x (max_connections ($maxconn) +
+max_prepared_transactions ($maxprep)) = $capacity lock-table slots.
+Importing it in one transaction (required for restore atomicity — see
+this script's own comment on -1 below) risks "out of shared memory" /
 "You might need to increase max_locks_per_transaction", for this restore
 or for the live app's own queries against the restored tables afterward.
 
@@ -387,14 +432,33 @@ MSG
 
 # ---- 3. ensure db is up (NOT the app) — shared by --drill and the real
 # restore below, both of which need it for the check and the trial import
-# that follow. A truly cold restore (fresh server, nothing ever started,
-# or recovering after a crash with nothing up) would otherwise fail right
-# here: `hs exec` into a stopped/nonexistent db container errors out
-# before anything is even attempted. `up -d db` is idempotent either way
-# — a no-op if db is already running (as it normally is when --drill runs
-# against a live stack).
+# that follow.
+#
+# `hs up -d db` is NOT side-effect-free on an already-running container:
+# `docker compose up` recreates a service whose actual container config
+# differs from compose.yaml's CURRENT desired state — exactly the state
+# right after this very change is pulled but before its one-time manual
+# apply step (docs/PLAYBOOK.md §6) has been done on a given host. Calling
+# it unconditionally would make --drill (contract: "real DB/app untouched")
+# recreate the live db container as a side effect of a routine/scheduled
+# drill, with the same brief downtime for `hindsight`'s open connections
+# that the manual apply step itself causes on purpose.
+#
+# So: only call `up -d db` when db is NOT already reachable at all (`hs
+# exec -T db true` fails outright for a stopped/nonexistent container,
+# cheaply and without starting anything) -- the genuine cold-restore case
+# (fresh server, nothing ever started, or recovering after a crash with
+# nothing up), for the real restore ONLY. --drill never calls it: if db
+# is not reachable, it refuses with a clear message instead of starting
+# (or recreating) it itself.
 say "Ensuring db is up (hindsight itself is untouched for now)"
-"$HS" up -d db
+if ! "$HS" exec -T db true >/dev/null 2>&1; then
+  if [ "$DRILL" = 1 ]; then
+    echo "ERROR: db is not reachable — --drill never starts or recreates it itself (that could recreate a live container whose config has changed since it was last started). Start it first: bin/hs up -d db" >&2
+    exit 1
+  fi
+  "$HS" up -d db
+fi
 for _ in $(seq 1 30); do
   "$HS" exec -T db pg_isready -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1 && break
   sleep 1

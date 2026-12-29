@@ -51,57 +51,27 @@ services:
     # the server (2026-12-29): `restore-db.sh --drill r2:latest` imported
     # all data then failed creating indexes with `ERROR: out of shared
     # memory` / `HINT: You might need to increase
-    # "max_locks_per_transaction"` / `CONTEXT: parallel worker`. The
-    # restore imports via a SINGLE transaction (`psql -1`, both the
-    # mandatory trial import and the real restore — see restore-db.sh's
-    # own comment on why -1 is never dropped): every CREATE TABLE/INDEX/
-    # SEQUENCE and PRIMARY KEY/UNIQUE constraint the dump creates holds
-    # its own lock for the rest of that transaction, never released until
-    # it commits. The schema has 961 banks and ~3000 indexes on
-    # memory_units alone (~3 partial HNSW indexes/bank, growing with every
-    # new bank) — this is NOT a fixed cost, it keeps growing.
+    # "max_locks_per_transaction"`. Full measured numbers (both object
+    # types, the live-app mechanism, the concurrency reproduction, and
+    # why 1024 and not some other value) are in docs/PLAYBOOK.md §6 "Lock-
+    # table capacity" — kept there, not duplicated here, so there is one
+    # place to update when the numbers change.
     #
-    # The live app hit the SAME shared lock table independently of any
-    # restore: 455 errors on 2026-12-20 and 18 on 2026-12-21 with no drill
-    # running, because the planner takes a share lock on EVERY index on a
-    # table it queries (not just the one it ends up using) — a session
-    # touching memory_units was seen holding ~2900 locks on its own, so a
-    # handful of concurrent queries against it is enough on its own.
+    # Memory cost, measured via `pg_shmem_allocations` on a scratch
+    # pgvector/pgvector:pg18 container (sum of ALL rows, default vs 1024,
+    # nothing else changed): 157,040,640 bytes -> 211,402,752 bytes, i.e.
+    # ~54.4MB more shared memory reserved at Postgres startup, regardless
+    # of whether that capacity is ever used — on a host with ~6GB RAM,
+    # 128MB shared_buffers and 256m shm_size (above), this is a small,
+    # fixed, one-time addition, not a per-connection or per-bank cost.
     #
-    # Measured on a scratch pgvector/pgvector:pg18 container (no network/
-    # app, max_connections=100 as here — the default used system-wide):
-    # a single transaction creating genuinely distinct lockable objects
-    # (tables, or real partial HNSW indexes on a tiny table, same
-    # either way) succeeds up to ~7200 of them and fails with the exact
-    # error above at ~7400+ — noticeably MORE than the textbook
-    # max_locks_per_transaction(64) x max_connections(100) = 6400 figure
-    # (Postgres's shared lock hash table has some growth headroom beyond
-    # that nominal size), but the SAME order of magnitude as today's
-    # index count, with no margin for the live app's own concurrent
-    # queries on top. At 1024, the SAME test passed up to 100,000 objects
-    # and only failed somewhere between 100,000 and 150,000 — roughly
-    # proportional to the 16x increase, and restore-db.sh's own new
-    # lock-capacity preflight check (see its comment) uses the
-    # conservative textbook formula, not this larger measured figure, to
-    # decide when to refuse.
-    #
-    # Memory cost, measured via `pg_shmem_allocations` on the same
-    # container (sum of ALL rows, default vs 1024, nothing else changed):
-    # 157,040,640 bytes -> 211,402,752 bytes, i.e. ~54.4MB more shared
-    # memory reserved at Postgres startup, regardless of whether that
-    # capacity is ever used — on a host with ~6GB RAM, 128MB
-    # shared_buffers and 256m shm_size (above), this is a small, fixed,
-    # one-time addition, not a per-connection or per-bank cost.
-    #
-    # This is HEADROOM, not a permanent fix. restore-db.sh's own
-    # check_lock_capacity budgets half of the nominal 1024 x 100 =
-    # 102,400 slots (i.e. ~51,200) to the dump's own objects — against
-    # today's ~3000-3100 (961 banks x ~3 indexes/bank, plus the handful
-    # of other tables/sequences/constraints), that is roughly 16-17x
-    # today's bank count before the SAME kind of exhaustion can recur,
-    # not an unlimited one: the index count keeps growing with every new
-    # bank. Revisit this setting (and the margin in restore-db.sh's
-    # check_lock_capacity) well before bank count approaches that range,
+    # This is HEADROOM, not a permanent fix: restore-db.sh's own
+    # check_lock_capacity (which also budgets for live concurrent app
+    # queries, not just the dump — see its own comment) estimates this
+    # buys roughly 8-9x today's bank count before the SAME kind of
+    # exhaustion can recur, not an unlimited amount — the index count
+    # keeps growing with every new bank. Revisit this setting (and that
+    # check's own margin) well before bank count approaches that range,
     # or sooner if the index-per-bank count itself changes.
     #
     # Takes effect only after the container is recreated (same mechanism

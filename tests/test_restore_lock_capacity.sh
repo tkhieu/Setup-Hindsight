@@ -145,17 +145,19 @@ rm -rf "$T2"
 trap - EXIT
 
 # ============================================================================
-# 3. A dump well under the budget (80 indexes, under the 100-slot budget)
-#    must pass through this check and reach the trial import normally.
+# 3. A dump well under the budget must pass through this check and reach
+#    the trial import normally. All indexes here land on the SAME table
+#    (make_dump's fixture), so required = needed + busiest_table_count =
+#    2 x needed -- 40 indexes gives required=80, under the 100-slot budget.
 # ============================================================================
 T3="$(mktemp -d)"
 trap 'rm -rf "$T3"' EXIT
 make_sandbox "$T3"
-make_dump "$T3" 80
+make_dump "$T3" 40
 
 cd "$T3"
 if ! out="$(./bin/restore-db.sh --drill "$T3/fixture-dump.sql.gz" </dev/null 2>&1)"; then
-  echo "FAIL: expected --drill to pass with 80 indexes (under the 100-slot budget)"
+  echo "FAIL: expected --drill to pass with 40 indexes on one table (required ~80, under the 100-slot budget)"
   echo "$out"
   exit 1
 fi
