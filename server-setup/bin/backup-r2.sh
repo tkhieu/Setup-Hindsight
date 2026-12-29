@@ -57,9 +57,22 @@ newest() { "$RCLONE" lsf "$DEST/$1" --files-only --include '*.sql.gz' 2>/dev/nul
 # stale" check below, no matter how far in the future).
 CLOCK_SKEW_ALLOWANCE_SECONDS=300
 
+# Documented upper bound for HINDSIGHT_BACKUP_STALE_HOURS: 1 year. Nothing
+# about "how stale is too stale for the 6h tier" is meaningfully different
+# past a few days, let alone a year, so this is a sanity cap, not a tuning
+# knob anyone should need to raise. It also keeps the validation below
+# from ever doing arithmetic on a pathologically long digit string: digit
+# COUNT is checked against this value's own digit count first, before
+# $((...)) ever runs, so an absurd input like 2562047788015216 (16 digits
+# -- confirmed to make a genuinely fresh snapshot read as stale once
+# multiplied by 3600, due to silently wrapping bash's 64-bit signed
+# arithmetic) or 18446744073709551617 (confirmed to be ACCEPTED outright,
+# for the same reason) is rejected by its length alone, never evaluated.
+STALE_LIMIT_MAX_HOURS=8760
+
 promote() {  # promote <dest-prefix>
   local dst="$1" src stamp iso snap_epoch now_epoch age_seconds \
-    stale_limit_hours stale_limit_seconds age_h age_m
+    stale_limit_hours stale_limit_trimmed stale_limit_seconds age_h age_m
   src="$(newest db/6h)"
   [ -n "$src" ] || { echo "no 6h snapshot to promote yet" >&2; exit 1; }
   log "promote db/6h/$src -> db/$dst/$src  (server-side)"
@@ -71,14 +84,39 @@ promote() {  # promote <dest-prefix>
   # calls promote() and never uses this var at all. `-` (not `:-`) so an
   # explicitly empty HINDSIGHT_BACKUP_STALE_HOURS="" is rejected as
   # invalid rather than silently falling back to the default — only an
-  # UNSET var gets the default. 10#$stale_limit_hours forces base-10
-  # arithmetic: a leading zero like "08" would otherwise make bash try to
-  # parse it as (invalid) octal and error out, or silently misread "012"
-  # as 10 instead of 12.
+  # UNSET var gets the default.
   stale_limit_hours="${HINDSIGHT_BACKUP_STALE_HOURS-18}"
-  [[ "$stale_limit_hours" =~ ^[0-9]+$ ]] && [ "$((10#$stale_limit_hours))" -gt 0 ] \
-    || { echo "invalid HINDSIGHT_BACKUP_STALE_HOURS: '$stale_limit_hours' (must be a positive integer, in hours)" >&2; exit 1; }
-  stale_limit_seconds=$(( 10#$stale_limit_hours * 3600 ))
+  case "$stale_limit_hours" in
+    ''|*[!0-9]*)
+      echo "invalid HINDSIGHT_BACKUP_STALE_HOURS: '$stale_limit_hours' (must be a positive integer, in hours, from 1 to $STALE_LIMIT_MAX_HOURS)" >&2
+      exit 1 ;;
+  esac
+  # Strip leading zeros (e.g. "08" -> "8") into a SEPARATE variable, purely
+  # to size- and range-check it -- stale_limit_hours itself (with any
+  # leading zeros intact) is still what gets shown in the error message
+  # below. Done by string manipulation, not `$(( ))`: a digit string can
+  # be arbitrarily long here (two real inputs that made it this far before
+  # this fix: 2562047788015216 and 18446744073709551617), and evaluating
+  # one of those in arithmetic context is exactly what silently wrapped
+  # bash's 64-bit signed arithmetic and let a huge/invalid "limit" through.
+  stale_limit_trimmed="$stale_limit_hours"
+  while [ "${#stale_limit_trimmed}" -gt 1 ]; do
+    case "$stale_limit_trimmed" in
+      0*) stale_limit_trimmed="${stale_limit_trimmed#0}" ;;
+      *) break ;;
+    esac
+  done
+  # Digit-COUNT comparison first (and short-circuits before any arithmetic
+  # runs at all when it fails) -- only once the trimmed string is known to
+  # have no more digits than STALE_LIMIT_MAX_HOURS itself is it safe to
+  # evaluate it with $(( )).
+  if [ "${#stale_limit_trimmed}" -gt "${#STALE_LIMIT_MAX_HOURS}" ] \
+       || [ "$((10#$stale_limit_trimmed))" -lt 1 ] \
+       || [ "$((10#$stale_limit_trimmed))" -gt "$STALE_LIMIT_MAX_HOURS" ]; then
+    echo "invalid HINDSIGHT_BACKUP_STALE_HOURS: '$stale_limit_hours' (must be a positive integer, in hours, from 1 to $STALE_LIMIT_MAX_HOURS)" >&2
+    exit 1
+  fi
+  stale_limit_seconds=$(( 10#$stale_limit_trimmed * 3600 ))
 
   # Copy happens UNCONDITIONALLY above, even for a stale snapshot — so the
   # last good 6h snapshot is never lost to the 6h tier's own 7-day R2
@@ -162,9 +200,9 @@ case "$MODE" in
     trap 'on_dump_signal HUP' HUP
 
     DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
-    DUMP_TMP_NAME_PREFIX="$(dump_tmp_name_prefix "$CONFIG_DIR")"
+    DUMP_TMP_NAME_PREFIX="$(dump_tmp_name_prefix "$CONFIG_DIR")" || exit 1
     sweep_stale_dump_tmp "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX"
-    tmp="$(mktemp "$DUMP_DIR/$DUMP_TMP_NAME_PREFIX.XXXXXX.sql.gz")"
+    tmp="$(mktemp "$(dump_tmp_mktemp_template "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX")")"
     chmod 600 "$tmp"
 
     final="db/6h/$STAMP.sql.gz"

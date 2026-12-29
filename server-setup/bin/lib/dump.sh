@@ -131,24 +131,61 @@ dump_tmp_dir() {  # dump_tmp_dir <config-dir>
   printf '%s\n' "$dir"
 }
 
-# A short, stable identifier for THIS checkout, derived from CONFIG_DIR.
-# The ops lock (bin/lib/lock.sh) is per checkout (CONFIG_DIR/.ops.lock),
-# but the dump-tmp DIRECTORY can be shared across checkouts (an operator
-# can point two checkouts' TMPDIR/HINDSIGHT_BACKUP_TMPDIR at the same
-# place, e.g. /var/tmp) -- so "this checkout's lock is free" does NOT by
-# itself mean "any hindsight-dump.* file in this directory is safe to
-# delete": it could be a SECOND checkout's still-active dump. Folding this
-# id into the filename itself (both when creating it and when sweeping)
-# means the sweep can only ever match names this exact checkout produced.
+# A stable, COLLISION-RESISTANT identifier for THIS checkout, derived from
+# CONFIG_DIR. The ops lock (bin/lib/lock.sh) is per checkout
+# (CONFIG_DIR/.ops.lock), but the dump-tmp DIRECTORY can be shared across
+# checkouts (an operator can point two checkouts' TMPDIR/
+# HINDSIGHT_BACKUP_TMPDIR at the same place, e.g. /var/tmp) -- so "this
+# checkout's lock is free" does NOT by itself mean "any hindsight-dump.*
+# file in this directory is safe to delete": it could be a SECOND
+# checkout's still-active dump. Folding this id into the filename itself
+# (both when creating it and when sweeping) means the sweep can only ever
+# match names this exact checkout produced -- PROVIDED the id itself does
+# not collide between two different checkouts. A 32-bit `cksum` was used
+# here previously and does collide in practice (confirmed: two distinct,
+# plausible checkout paths, '/home/ops/checkouts/hindsight-718169249' and
+# '/home/ops/checkouts/hindsight-795713693', both cksum to 1997184678,
+# with real-world fallout -- one checkout's sweep deleting another's
+# active dump) -- sha256 (256 bits kept in full) makes that practically
+# impossible. Fails loudly, never falls back to an empty/weak id, if no
+# sha256 tool is present (sha256sum and shasum are both standard on
+# Ubuntu and on every host these scripts run or are tested on).
 dump_tmp_checkout_id() {  # dump_tmp_checkout_id <config-dir>
-  printf '%s' "$1" | cksum | cut -d' ' -f1
+  local config_dir="$1" id
+  if command -v sha256sum >/dev/null 2>&1; then
+    id="$(printf '%s' "$config_dir" | sha256sum | cut -d' ' -f1)"
+  elif command -v shasum >/dev/null 2>&1; then
+    id="$(printf '%s' "$config_dir" | shasum -a 256 | cut -d' ' -f1)"
+  else
+    echo "ERROR: neither sha256sum nor shasum is available -- cannot derive a collision-resistant checkout identifier for '$config_dir'" >&2
+    return 1
+  fi
+  [ -n "$id" ] || { echo "ERROR: could not compute a checkout identifier for '$config_dir'" >&2; return 1; }
+  printf '%s' "$id"
 }
 
-# The exact name prefix used BOTH to create a dump file's name (mktemp's
-# template) and to limit sweep_stale_dump_tmp below to files this exact
-# checkout created -- never just "this user" or "looks like ours".
+# The exact name prefix used BOTH to create a dump file's name (via
+# dump_tmp_mktemp_template below) and to limit sweep_stale_dump_tmp to
+# files this exact checkout created -- never just "this user" or "looks
+# like ours". Propagates dump_tmp_checkout_id's failure instead of
+# printing it and silently continuing with an empty id.
 dump_tmp_name_prefix() {  # dump_tmp_name_prefix <config-dir>
-  printf '%s.%s' "$DUMP_TMP_PREFIX" "$(dump_tmp_checkout_id "$1")"
+  local config_dir="$1" id
+  id="$(dump_tmp_checkout_id "$config_dir")" || return 1
+  printf '%s.%s' "$DUMP_TMP_PREFIX" "$id"
+}
+
+# Single source of truth for the generated dump file's exact name shape:
+# <prefix>.<DUMP_TMP_MKTEMP_X, filled in by mktemp(1) with random
+# characters>.sql.gz. dump_tmp_mktemp_template gives mktemp its template;
+# sweep_stale_dump_tmp's glob below is built from the SAME
+# DUMP_TMP_MKTEMP_X (one literal '?' per 'X') so it only ever matches a
+# real generated dump file -- never e.g. a same-prefixed but differently-
+# shaped file like "<prefix>.notes".
+DUMP_TMP_MKTEMP_X="XXXXXX"
+
+dump_tmp_mktemp_template() {  # dump_tmp_mktemp_template <dir> <prefix>
+  printf '%s/%s.%s.sql.gz' "$1" "$2" "$DUMP_TMP_MKTEMP_X"
 }
 
 # Removes leftover dump temp files a PREVIOUS run of THIS checkout could
@@ -164,15 +201,25 @@ dump_tmp_name_prefix() {  # dump_tmp_name_prefix <config-dir>
 # Deliberately the narrowest possible blast radius, and deliberately never
 # lets a skip or a single failure abort the caller: only inside the given
 # directory (never backups/ itself); only names matching this checkout's
-# exact prefix; a symlink, directory, or anything else that is not a
-# plain regular file is silently skipped, not followed or removed; only
-# files this user owns are candidates at all; and a failed `rm` on one of
-# OUR OWN files prints a warning and moves on instead of aborting the
-# whole backup/restore run under `set -e`. This function always returns 0.
+# exact prefix AND the exact generated-name shape (dump_tmp_mktemp_template
+# above) -- e.g. a same-prefixed "<prefix>.notes" file is never a
+# candidate, because its tail isn't the shape mktemp actually produces; a
+# symlink, directory, or anything else that is not a plain regular file is
+# silently skipped, not followed or removed; only files this user owns are
+# candidates at all; and a failed `rm` on one of OUR OWN files prints a
+# warning and moves on instead of aborting the whole backup/restore run
+# under `set -e`. This function always returns 0.
 sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
-  local dir="$1" prefix="$2" f
+  local dir="$1" prefix="$2" glob_x f
   [ -d "$dir" ] || return 0
-  for f in "$dir/$prefix".*; do
+  glob_x="$(printf '%s' "$DUMP_TMP_MKTEMP_X" | sed 's/./?/g')"
+  # "$dir/$prefix" quoted (dir/prefix can contain nothing glob-relevant,
+  # but quoting is still correct practice) -- $glob_x deliberately left
+  # UNQUOTED: it is nothing but literal '?' characters, and quoting them
+  # would suppress the very pathname expansion this loop depends on,
+  # silently turning every iteration into "no file is named exactly
+  # this literal pattern" and sweeping nothing at all.
+  for f in "$dir/$prefix".$glob_x.sql.gz; do
     # An empty glob match leaves $f as the literal, unexpanded pattern.
     # `-L` alongside `-e` so a dangling symlink (which fails `-e`) is still
     # recognized as a real directory entry, not silently skipped as "no

@@ -154,11 +154,14 @@ trap cleanup_restore EXIT
 # quirks, and — critically — so execution never resumes past the
 # interruption point: this covers the `timeout`-wrapped path from
 # bin/upgrade.sh's auto-rollback and systemd's TimeoutStartSec exactly as
-# it covers a plain signal. SIGKILL can't be trapped at all, nor can a
-# signal land in the instant between mktemp creating TMP's file and the
-# shell capturing its name below -- sweep_stale_dump_tmp (right after
-# DUMP_DIR is resolved) is what catches that sliver, and SIGKILL's
-# TRIAL_DB/DRILL_CID, on the NEXT run.
+# it covers a plain signal. SIGKILL can't be trapped at all: TMP's own
+# leftover from a SIGKILL'd run (including the sliver between mktemp
+# creating its file and the shell capturing its name below) is what
+# sweep_stale_dump_tmp (right after DUMP_DIR is resolved) cleans up on the
+# NEXT run -- but that sweep only ever removes dump-shaped temp files, so
+# TRIAL_DB/DRILL_CID from a SIGKILL'd run are NOT touched by it and remain
+# a pre-existing gap this change does not newly introduce or attempt to
+# close.
 on_restore_signal() {  # on_restore_signal <TERM|INT|HUP>
   local sig="$1" code
   trap - EXIT INT TERM HUP
@@ -176,9 +179,9 @@ trap 'on_restore_signal INT' INT
 trap 'on_restore_signal HUP' HUP
 
 DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
-DUMP_TMP_NAME_PREFIX="$(dump_tmp_name_prefix "$CONFIG_DIR")"
+DUMP_TMP_NAME_PREFIX="$(dump_tmp_name_prefix "$CONFIG_DIR")" || exit 1
 sweep_stale_dump_tmp "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX"
-TMP="$(mktemp "$DUMP_DIR/$DUMP_TMP_NAME_PREFIX.XXXXXX.sql.gz")"
+TMP="$(mktemp "$(dump_tmp_mktemp_template "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX")")"
 chmod 600 "$TMP"
 
 if [ -n "$R2_KEY" ]; then

@@ -38,7 +38,7 @@ PREFIX_B="$(dump_tmp_name_prefix "$CONFIG_B")"
 SHARED_DIR="$TMP/shared-tmp"
 mkdir -p "$SHARED_DIR"
 
-OURS_STALE="$SHARED_DIR/$PREFIX_A.LEFTOVER.sql.gz"
+OURS_STALE="$SHARED_DIR/$PREFIX_A.LEFTO1.sql.gz"
 printf 'leftover bytes from a SIGKILLed run of checkout A' > "$OURS_STALE"
 
 OTHER_CHECKOUT_ACTIVE="$SHARED_DIR/$PREFIX_B.ACTIVE.sql.gz"
@@ -49,15 +49,22 @@ printf 'shares only the bare hindsight-dump prefix, not our full one' > "$UNRELA
 
 SYMLINK_TARGET="$TMP/symlink-target.sql.gz"
 printf 'a real file a symlink points at' > "$SYMLINK_TARGET"
-OURS_SYMLINK="$SHARED_DIR/$PREFIX_A.SYMLINK.sql.gz"
+OURS_SYMLINK="$SHARED_DIR/$PREFIX_A.SYMLNK.sql.gz"
 ln -s "$SYMLINK_TARGET" "$OURS_SYMLINK"
 
-OURS_DANGLING_SYMLINK="$SHARED_DIR/$PREFIX_A.DANGLING.sql.gz"
+OURS_DANGLING_SYMLINK="$SHARED_DIR/$PREFIX_A.DANGL1.sql.gz"
 ln -s "$TMP/does-not-exist.sql.gz" "$OURS_DANGLING_SYMLINK"
 
-OURS_DIRECTORY="$SHARED_DIR/$PREFIX_A.DIRENTRY.sql.gz"
+OURS_DIRECTORY="$SHARED_DIR/$PREFIX_A.DIRENT.sql.gz"
 mkdir -p "$OURS_DIRECTORY"
 printf 'a file inside the matching-named directory, must survive too' > "$OURS_DIRECTORY/inner-file"
+
+# Same prefix, but NOT the shape a real generated dump file has (prefix +
+# exactly 6 mktemp-filled characters + .sql.gz) -- a plain note someone
+# left next to their dumps, named to start with our own prefix by
+# coincidence, must never look like a candidate.
+OURS_NOTES="$SHARED_DIR/$PREFIX_A.notes"
+printf 'a note, not a generated dump file, despite sharing our prefix' > "$OURS_NOTES"
 
 # The call itself: under `set -eu`, if sweep_stale_dump_tmp ever returned
 # non-zero because it SKIPPED one of the entries above (the symlink, the
@@ -74,6 +81,37 @@ sweep_stale_dump_tmp "$SHARED_DIR" "$PREFIX_A"
 [ -L "$OURS_DANGLING_SYMLINK" ] || { echo "FAIL: swept a dangling symlink matching our own prefix: $OURS_DANGLING_SYMLINK"; exit 1; }
 [ -d "$OURS_DIRECTORY" ] || { echo "FAIL: swept a directory matching our own prefix: $OURS_DIRECTORY"; exit 1; }
 [ -e "$OURS_DIRECTORY/inner-file" ] || { echo "FAIL: sweep reached inside a matching-named directory: $OURS_DIRECTORY/inner-file"; exit 1; }
+[ -e "$OURS_NOTES" ] || { echo "FAIL: swept a same-prefixed file that is not shaped like a generated dump (*.notes): $OURS_NOTES"; exit 1; }
+
+# ============================================================================
+# Part 1b: dump_tmp_checkout_id must be collision-resistant. The library
+# used to derive this id with 32-bit `cksum`, which collides in practice:
+# these two exact paths both cksum to 1997184678 (verified against the
+# real cksum(1) binary). With sha256 they must produce different prefixes,
+# and a sweep scoped to one must never touch the other's file.
+# ============================================================================
+COLLIDING_PATH_1="/home/ops/checkouts/hindsight-718169249"
+COLLIDING_PATH_2="/home/ops/checkouts/hindsight-795713693"
+if command -v cksum >/dev/null 2>&1; then
+  cksum_1="$(printf '%s' "$COLLIDING_PATH_1" | cksum | cut -d' ' -f1)"
+  cksum_2="$(printf '%s' "$COLLIDING_PATH_2" | cksum | cut -d' ' -f1)"
+  [ "$cksum_1" = "$cksum_2" ] && [ "$cksum_1" = "1997184678" ] \
+    || { echo "FAIL: test fixture assumption broken -- these two paths no longer collide under cksum(1) ($cksum_1 vs $cksum_2)"; exit 1; }
+fi
+PREFIX_COLLIDE_1="$(dump_tmp_name_prefix "$COLLIDING_PATH_1")"
+PREFIX_COLLIDE_2="$(dump_tmp_name_prefix "$COLLIDING_PATH_2")"
+[ "$PREFIX_COLLIDE_1" != "$PREFIX_COLLIDE_2" ] \
+  || { echo "FAIL: two checkout paths that collide under cksum(1) also collide under dump_tmp_name_prefix -- still not collision-resistant"; exit 1; }
+
+COLLIDE_SHARED_DIR="$TMP/collide-shared-tmp"
+mkdir -p "$COLLIDE_SHARED_DIR"
+COLLIDE_1_ACTIVE="$COLLIDE_SHARED_DIR/$PREFIX_COLLIDE_1.ACTIVE.sql.gz"
+printf 'checkout 1 (ex-colliding path) still active' > "$COLLIDE_1_ACTIVE"
+COLLIDE_2_STALE="$COLLIDE_SHARED_DIR/$PREFIX_COLLIDE_2.LEFTO1.sql.gz"
+printf 'checkout 2 (ex-colliding path) stale leftover' > "$COLLIDE_2_STALE"
+sweep_stale_dump_tmp "$COLLIDE_SHARED_DIR" "$PREFIX_COLLIDE_2"
+[ -e "$COLLIDE_1_ACTIVE" ] || { echo "FAIL: swept a formerly cksum-colliding checkout's active file: $COLLIDE_1_ACTIVE"; exit 1; }
+[ ! -e "$COLLIDE_2_STALE" ] || { echo "FAIL: did not sweep the genuine leftover of the other formerly-colliding checkout: $COLLIDE_2_STALE"; exit 1; }
 
 # ============================================================================
 # Part 2: a bare call against a directory holding ONLY a skippable entry
@@ -84,7 +122,7 @@ sweep_stale_dump_tmp "$SHARED_DIR" "$PREFIX_A"
 # ============================================================================
 ONLY_SKIP_DIR="$TMP/only-skip"
 mkdir -p "$ONLY_SKIP_DIR"
-ln -s "$TMP/also-does-not-exist" "$ONLY_SKIP_DIR/$PREFIX_A.ONLY.sql.gz"
+ln -s "$TMP/also-does-not-exist" "$ONLY_SKIP_DIR/$PREFIX_A.ONLY01.sql.gz"
 sweep_stale_dump_tmp "$ONLY_SKIP_DIR" "$PREFIX_A"
 rc=$?
 [ "$rc" -eq 0 ] || { echo "FAIL: sweep_stale_dump_tmp returned $rc (expected 0) when its only candidate had to be skipped"; exit 1; }
@@ -155,7 +193,7 @@ export RCLONE_BIN="$RUN_TMP/fake-rclone"
 # under that real prefix.
 mkdir -p "$RUN_TMP/backups/tmp"
 RUN_PREFIX="$(dump_tmp_name_prefix "$RUN_TMP")"
-REAL_STALE="$RUN_TMP/backups/tmp/$RUN_PREFIX.LEFTOVER.sql.gz"
+REAL_STALE="$RUN_TMP/backups/tmp/$RUN_PREFIX.LEFTO1.sql.gz"
 printf 'leftover bytes from a SIGKILLed run' > "$REAL_STALE"
 UNRELATED_IN_TMPDIR="$RUN_TMP/backups/tmp/not-ours.sql.gz"
 printf 'not a hindsight-dump file' > "$UNRELATED_IN_TMPDIR"

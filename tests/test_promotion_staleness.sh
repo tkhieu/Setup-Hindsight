@@ -250,4 +250,36 @@ if ! out="$(HINDSIGHT_BACKUP_STALE_HOURS='' ./bin/backup-r2.sh 6h </dev/null 2>&
   echo "FAIL: an empty HINDSIGHT_BACKUP_STALE_HOURS must not affect 6h mode either, got:"; echo "$out"; exit 1
 fi
 
+# ============================================================================
+# 12. HINDSIGHT_BACKUP_STALE_HOURS has a documented upper bound
+#     (STALE_LIMIT_MAX_HOURS=8760h, 1 year): exactly at the max must be
+#     accepted, one hour above it must be rejected, and two real
+#     arithmetic-overflow values (one that made a fresh snapshot read as
+#     stale, one that was accepted outright) must both be rejected by
+#     digit count alone, never reaching `$(( ))`.
+# ============================================================================
+: > "$RCLONE_LOG"
+LSF_STAMP="$(date -u -d '1 hour ago' +%Y%m%dT%H%M%SZ)"
+if ! out="$(HINDSIGHT_BACKUP_STALE_HOURS=8760 ./bin/backup-r2.sh daily </dev/null 2>&1)"; then
+  echo "FAIL: HINDSIGHT_BACKUP_STALE_HOURS=8760 (the documented max) must be accepted as a valid limit, got:"; echo "$out"; exit 1
+fi
+
+set +e
+out="$(HINDSIGHT_BACKUP_STALE_HOURS=8761 ./bin/backup-r2.sh daily </dev/null 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL: HINDSIGHT_BACKUP_STALE_HOURS=8761 (one above the documented max) must be rejected, got exit 0:"; echo "$out"; exit 1; }
+printf '%s' "$out" | grep -qi "invalid HINDSIGHT_BACKUP_STALE_HOURS" \
+  || { echo "FAIL: expected a clear invalid-limit message for 8761, got:"; echo "$out"; exit 1; }
+
+for overflow_value in 2562047788015216 18446744073709551617; do
+  set +e
+  out="$(HINDSIGHT_BACKUP_STALE_HOURS="$overflow_value" ./bin/backup-r2.sh daily </dev/null 2>&1)"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || { echo "FAIL: HINDSIGHT_BACKUP_STALE_HOURS=$overflow_value must be rejected, got exit 0:"; echo "$out"; exit 1; }
+  printf '%s' "$out" | grep -qi "invalid HINDSIGHT_BACKUP_STALE_HOURS" \
+    || { echo "FAIL: expected a clear invalid-limit message for overflow value $overflow_value, got:"; echo "$out"; exit 1; }
+done
+
 echo ok
