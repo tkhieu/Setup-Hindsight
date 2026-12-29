@@ -50,13 +50,46 @@ log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 # Newest object directly under a prefix (ISO stamp filenames sort correctly).
 newest() { "$RCLONE" lsf "$DEST/$1" --files-only --include '*.sql.gz' 2>/dev/null | sort | tail -1; }
 
+# Overridable: tolerates exactly one missed 6h run (~12h gap between the
+# two snapshots either side of it) but not a day-long outage. Deliberately
+# a single flat default rather than per-tier: daily/weekly/monthly all
+# promote from the SAME newest db/6h snapshot, so they'd all go stale (or
+# not) together anyway.
+STALE_LIMIT_HOURS="${HINDSIGHT_BACKUP_STALE_HOURS:-18}"
+[[ "$STALE_LIMIT_HOURS" =~ ^[0-9]+$ ]] && [ "$STALE_LIMIT_HOURS" -gt 0 ] \
+  || { echo "invalid HINDSIGHT_BACKUP_STALE_HOURS: '$STALE_LIMIT_HOURS' (must be a positive integer, in hours)" >&2; exit 1; }
+
 promote() {  # promote <dest-prefix>
-  local dst="$1" src
+  local dst="$1" src stamp iso snap_epoch now_epoch age_hours
   src="$(newest db/6h)"
   [ -n "$src" ] || { echo "no 6h snapshot to promote yet" >&2; exit 1; }
   log "promote db/6h/$src -> db/$dst/$src  (server-side)"
   "$RCLONE" copyto "$DEST/db/6h/$src" "$DEST/db/$dst/$src"
   log "done"
+
+  # Copy happens UNCONDITIONALLY above, even for a stale snapshot — so the
+  # last good 6h snapshot is never lost to the 6h tier's own 7-day R2
+  # lifecycle expiry just because the 6h cadence itself broke. The failure
+  # below only ever follows a successful copy; it exists purely so
+  # OnFailure (systemd unit, see systemd/hindsight-backup@.service) fires
+  # and someone notices the 6h tier is broken, instead of daily/weekly/
+  # monthly silently "succeeding" on the same stale snapshot forever (the
+  # exact outage this masked from 2026-12-20 to 2026-12-27/28).
+  stamp="${src%.sql.gz}"
+  if [[ "$stamp" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$ ]]; then
+    iso="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}T${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}Z"
+    snap_epoch="$(date -u -d "$iso" +%s 2>/dev/null)" && [ -n "$snap_epoch" ] \
+      || { echo "ERROR: could not parse snapshot timestamp '$stamp' from $src" >&2; exit 1; }
+  else
+    echo "ERROR: snapshot filename '$src' does not have the expected UTC-stamp format (YYYYMMDDTHHMMSSZ) — cannot check its age" >&2
+    exit 1
+  fi
+  now_epoch="$(date -u +%s)"
+  age_hours=$(( (now_epoch - snap_epoch) / 3600 ))
+  if [ "$age_hours" -gt "$STALE_LIMIT_HOURS" ]; then
+    echo "ERROR: promoted db/6h/$src to db/$dst/, but it is ${age_hours}h old (limit: ${STALE_LIMIT_HOURS}h, set via HINDSIGHT_BACKUP_STALE_HOURS) — the 6h tier looks broken, investigate why 6h backups stopped." >&2
+    exit 1
+  fi
 }
 
 case "$MODE" in
@@ -68,9 +101,37 @@ case "$MODE" in
     # upload — not after, via a staging/ prefix and a round-trip read-back
     # of its size. On any failure, nothing is uploaded at all: no object of
     # any kind, in any prefix, not even transiently.
-    tmp="$(mktemp)"
-    # shellcheck disable=SC2064  # $tmp must expand now — it is fixed above
-    trap "rm -f '$tmp'" EXIT
+    DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
+    sweep_stale_dump_tmp "$DUMP_DIR"
+    tmp="$(mktemp "$DUMP_DIR/$DUMP_TMP_PREFIX.XXXXXX.sql.gz")"
+    chmod 600 "$tmp"
+
+    # EXIT handles normal success/failure exits. TERM/INT/HUP are trapped
+    # explicitly (not left to bash's untrapped-signal default) so cleanup
+    # is guaranteed regardless of shell/version quirks, and — critically —
+    # so execution never resumes past the interruption point: each signal
+    # handler removes $tmp and exits immediately itself, instead of merely
+    # running a cleanup command and falling back into the script body
+    # (which could then try to upload a $tmp that cleanup just deleted).
+    # SIGKILL can't be trapped at all; sweep_stale_dump_tmp above is what
+    # catches that case, on the NEXT run.
+    on_dump_exit() { rm -f "$tmp"; }
+    trap on_dump_exit EXIT
+    on_dump_signal() {  # on_dump_signal <TERM|INT|HUP>
+      local sig="$1" code
+      trap - EXIT INT TERM HUP
+      case "$sig" in
+        TERM) code=143 ;;
+        INT) code=130 ;;
+        *) code=129 ;;
+      esac
+      on_dump_exit
+      echo "ERROR: backup-r2.sh 6h interrupted by SIG$sig — temp dump removed, nothing uploaded." >&2
+      exit "$code"
+    }
+    trap 'on_dump_signal TERM' TERM
+    trap 'on_dump_signal INT' INT
+    trap 'on_dump_signal HUP' HUP
 
     final="db/6h/$STAMP.sql.gz"
     log "dump -> $tmp (local)"

@@ -63,6 +63,10 @@ RCLONE_CONFIG_R2_ACCESS_KEY_ID=x
 RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=y
 EOF
 
+# "lsf" reports a FRESH 6h snapshot (computed now, not a fixed past date) —
+# this test is about mode-routing/never-delete, not snapshot age; staleness
+# itself has its own dedicated test (test_promotion_staleness.sh).
+FRESH_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RCLONE_LOG="$TMP/rclone.log"
 : > "$RCLONE_LOG"
 cat > "$TMP/fake-rclone" <<EOF
@@ -73,7 +77,7 @@ case "\$cmd" in
   delete|deletefile|purge|rmdirs|move|moveto|rmdir)
     echo "fake-rclone: VIOLATION: destructive command '\$cmd' called" >&2
     exit 2 ;;
-  lsf) echo "20260101T000000Z.sql.gz"; exit 0 ;;
+  lsf) echo "$FRESH_STAMP.sql.gz"; exit 0 ;;
   copyto) exit 0 ;;
   *) exit 0 ;;
 esac

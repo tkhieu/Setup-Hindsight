@@ -437,6 +437,47 @@ trước khi restore (§6) fail trên đúng server mới cài.
 theo bucket không có quyền `CreateBucket`, mà rclone mặc định gọi nó để
 kiểm tra bucket tồn tại trước khi upload → mọi lần ghi fail với
 `CreateBucket 403 AccessDenied`. Lỗi này trông hệt như credential sai.
+
+**Dump tạm không còn nằm trên `/tmp`.** `bin/backup-r2.sh` (chế độ `6h`) và
+`bin/restore-db.sh` ghi file dump nén đầy đủ qua `dump_tmp_dir()`
+(`bin/lib/dump.sh`): ưu tiên `TMPDIR` nếu bạn/một đơn vị systemd tự set nó,
+rồi đến `HINDSIGHT_BACKUP_TMPDIR`, mặc định `backups/tmp` — cùng ổ đĩa với
+`backups/` (còn ~28GB trống), **không phải** `/tmp` (tmpfs RAM, quota theo
+user chỉ 2-2.8GB tuỳ lần boot — nguyên nhân outage backup R2 từ
+2026-12-20 đến 2026-12-28: dump nén ~2.64GB vượt quota). Thư mục không tồn
+tại/không ghi được thì script báo lỗi rõ ngay, không âm thầm rơi lại
+`/tmp`. File dump tạm luôn mode `0600`. Mỗi lần chạy quét và xoá file tạm
+còn sót lại từ lần chạy trước bị `SIGKILL` (tín hiệu duy nhất không trap
+được — `SIGTERM`/`SIGINT`/`SIGHUP`, kể cả qua `timeout` ở `upgrade.sh` hay
+`TimeoutStartSec` của systemd, đều dọn dẹp và thoát khác 0 ngay) — chỉ xoá
+file đúng tiền tố `hindsight-dump.*` bên trong chính thư mục tạm đó, của
+đúng user này, **không bao giờ** đụng tới `backups/` hay file của process
+khác.
+
+⚠️ Nếu server đang có drop-in tạm thời đặt `TMPDIR=/var/tmp` riêng cho
+`hindsight-backup@.service` (file
+`~/.config/systemd/user/hindsight-backup@.service.d/tmpdir.conf`) — sau
+khi deploy bản có `dump_tmp_dir()` ở trên thì không còn cần nữa (mặc định
+mới đã tự dùng `backups/tmp` trên ổ đĩa mà không cần `TMPDIR`). Xoá nó đi
+cho gọn (không bắt buộc — `TMPDIR` set tay luôn được tôn trọng, không xung
+đột với mặc định mới):
+
+```bash
+rm ~/.config/systemd/user/hindsight-backup@.service.d/tmpdir.conf
+systemctl --user daemon-reload
+```
+
+**`daily`/`weekly`/`monthly` kiểm tuổi bản `6h` mới nhất trước khi coi là
+xong.** Luôn copy bản `6h` mới nhất sang tầng đích TRƯỚC (không bao giờ để
+mất bản tốt cuối cùng chỉ vì tầng `6h` tự nó đang hỏng — bản `6h` hết hạn
+sau 7 ngày theo lifecycle rule, §4.3), nhưng nếu bản đó cũ hơn
+`HINDSIGHT_BACKUP_STALE_HOURS` (mặc định **18 giờ** — chịu được đúng một
+lần `6h` bị lỡ, ~12 giờ, nhưng không chịu được outage cỡ một ngày) thì
+script thoát khác 0, in rõ tên bản/tuổi/ngưỡng, để `OnFailure`
+(`systemd/hindsight-backup@.service`) gửi Telegram. Đây đúng là cách phát
+hiện sự cố 2026-12-20→28: tầng `6h` lỗi liên tục 9 ngày nhưng `daily` (rồi
+`weekly` ngày 27/12) vẫn "thành công" vì chỉ re-copy đúng bản 20/12 mỗi
+lần — không có cơ chế này thì không ai biết tầng `6h` đã chết.
 ---
 
 ## 6. Restore (thật)
@@ -864,6 +905,8 @@ Unit `hindsight-backup@.service` và `hindsight-upgrade-check.service` gửi Tel
 | Cùng lúc 3 app backup, máy chậm hẳn lúc 01:00-01:35 (giờ local server, xem §5) | Multica/Omnigent/Hindsight timer gần giờ nhau (đã lệch 5-15 phút có chủ đích, nhưng `RandomizedDelaySec` vẫn có thể trùng ngẫu nhiên) | `systemctl --user list-timers` xem giờ chạy thật; không phải lỗi, chỉ là trùng xác suất thấp |
 | `site trả 502/530` | cloudflared chết hoặc container down | `systemctl --user status cloudflared-hindsight` → `bin/hs ps` |
 | Backup R2 fail với `CreateBucket 403` | thiếu `RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true`, hoặc token R2 sai scope | xem §5 |
+| `backup-r2.sh`/`restore-db.sh` báo "dump temp directory ... is missing or not writable" | `TMPDIR`/`HINDSIGHT_BACKUP_TMPDIR` trỏ tới thư mục không tồn tại hoặc không ghi được | tạo thư mục đó, hoặc bỏ biến override để dùng mặc định `backups/tmp` (xem §5) |
+| `backup-r2.sh daily/weekly/monthly` báo "... it is Xh old (limit: Yh) — the 6h tier looks broken" | tầng `6h` đã ngừng tạo bản mới lâu hơn `HINDSIGHT_BACKUP_STALE_HOURS` (mặc định 18h) | bản cũ đã được copy sang tầng đích rồi — không mất gì; tra tại sao `6h` ngừng (khoá `.ops.lock` kẹt, hết quota `/tmp` cũ, systemd timer không chạy — xem §5/§8b) rồi để `6h` chạy lại bình thường |
 | Timer không chạy sau khi SSH logout | chưa `loginctl enable-linger` | `bin/install-systemd.sh` tự kiểm tra, báo lỗi rõ nếu cần `sudo` làm thay |
 | Diễn tập restore fail "table missing/empty" | xem §7 "Đọc kết quả thế nào" | |
 | `check-upstream.sh` không gửi Telegram | `ops-notify` chưa cài hoặc gửi lỗi | cài từ Setup-Omnigent RUNBOOK §8, chạy `~/.local/bin/ops-notify --test`, xem `journalctl --user -u hindsight-upgrade-check` |

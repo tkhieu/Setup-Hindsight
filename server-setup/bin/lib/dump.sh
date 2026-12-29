@@ -89,3 +89,48 @@ assert_valid_pg_dump() {  # assert_valid_pg_dump <gzip-file>
     }
   '
 }
+
+# Shared location for a full-size temporary dump file (bin/backup-r2.sh's 6h
+# dump before upload, bin/restore-db.sh's fetched/local copy before trial
+# import) -- NEVER bare `mktemp`/`/tmp`: on this fleet /tmp is a RAM-backed
+# tmpfs with a per-user quota well under one compressed dump. Resolution
+# order: an explicitly set TMPDIR wins (an operator's shell, or a systemd
+# drop-in's Environment=TMPDIR=..., keeps working unchanged and is never
+# second-guessed); otherwise HINDSIGHT_BACKUP_TMPDIR; otherwise
+# CONFIG_DIR/backups/tmp, which lives on the same disk-backed filesystem as
+# CONFIG_DIR/backups itself (28GB free, confirmed on the server), not /tmp.
+DUMP_TMP_PREFIX="hindsight-dump"
+
+dump_tmp_dir() {  # dump_tmp_dir <config-dir>
+  local config_dir="$1" dir
+  if [ -n "${TMPDIR:-}" ]; then
+    dir="$TMPDIR"
+  else
+    dir="${HINDSIGHT_BACKUP_TMPDIR:-$config_dir/backups/tmp}"
+  fi
+  mkdir -p "$dir" 2>/dev/null
+  if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
+    echo "ERROR: dump temp directory '$dir' is missing or not writable — set TMPDIR or HINDSIGHT_BACKUP_TMPDIR to a writable, disk-backed directory." >&2
+    return 1
+  fi
+  printf '%s\n' "$dir"
+}
+
+# Removes leftover dump temp files a PREVIOUS run could not clean up after
+# itself (the only way that happens is SIGKILL, which can't be trapped —
+# every signal these scripts DO trap removes its own file before exiting).
+# Callers run this right after acquire_ops_lock, so no other
+# backup/restore run can be using the directory concurrently at the same
+# time. Deliberately the narrowest possible blast radius: only inside the
+# given dump-tmp directory (never backups/ itself, which holds real
+# completed backups and is never touched here), only our own filename
+# prefix, only plain files, only ones this user owns — never another
+# process's file, and never anything that isn't unambiguously one of ours.
+sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir>
+  local dir="$1" f
+  [ -d "$dir" ] || return 0
+  for f in "$dir/$DUMP_TMP_PREFIX".*; do
+    [ -e "$f" ] || continue
+    [ -f "$f" ] && [ -O "$f" ] && rm -f -- "$f"
+  done
+}
