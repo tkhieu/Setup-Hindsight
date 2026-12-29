@@ -67,12 +67,15 @@ services:
     #
     # This is HEADROOM, not a permanent fix: restore-db.sh's own
     # check_lock_capacity (which also budgets for live concurrent app
-    # queries, not just the dump — see its own comment) estimates this
-    # buys roughly 8-9x today's bank count before the SAME kind of
-    # exhaustion can recur, not an unlimited amount — the index count
-    # keeps growing with every new bank. Revisit this setting (and that
-    # check's own margin) well before bank count approaches that range,
-    # or sooner if the index-per-bank count itself changes.
+    # queries, not just the dump — see its own comment) computes, from
+    # its formula, that it starts REFUSING at roughly 8-9x today's bank
+    # count — that is where our own conservative check trips, not a
+    # measured or predicted point where real lock-table exhaustion would
+    # actually occur; the true failure point could be higher or lower.
+    # Either way it is not an unlimited amount — the index count keeps
+    # growing with every new bank. Revisit this setting (and that check's
+    # own margin) well before bank count approaches that range, or sooner
+    # if the index-per-bank count itself changes.
     #
     # Takes effect only after the container is recreated (same mechanism
     # as shm_size above — `bin/hs up -d db`; `restart` is NOT enough,

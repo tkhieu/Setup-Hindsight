@@ -28,6 +28,7 @@ make_sandbox() {  # make_sandbox <dir> <mlpt> <maxconn> <maxprep>
   cp "$SS/bin/lib/env.sh" "$dir/bin/lib/env.sh"
   cp "$SS/bin/lib/dump.sh" "$dir/bin/lib/dump.sh"
   cp "$SS/bin/lib/lock.sh" "$dir/bin/lib/lock.sh"
+  cp "$SS/bin/lib/lock_capacity.sh" "$dir/bin/lib/lock_capacity.sh"
   chmod +x "$dir/bin/restore-db.sh"
 
   cat > "$dir/bin/hs" <<EOF

@@ -539,34 +539,42 @@ chạy `psql -1` (một transaction duy nhất — xem bước 12 dưới): mỗ
 `CREATE TABLE`/`INDEX`/`SEQUENCE` và mỗi `ADD CONSTRAINT` trong dump giữ
 một khoá tới hết transaction đó, không nhả ra cho tới khi commit. Đo thật
 trên scratch Postgres cùng major version (pgvector/pgvector:pg18, 2026-12),
-một transaction duy nhất, KHÔNG có gì khác chạy đồng thời:
+một transaction duy nhất, KHÔNG có gì khác chạy đồng thời, mỗi ranh giới
+pass/fail xác nhận lại ít nhất hai lần để loại nhiễu ±1 từ hoạt động nền
+(autovacuum...):
 mặc định `max_locks_per_transaction=64` (tức `64 × (100 + 0) = 6400` khoá
-danh nghĩa) — tạo ~7200 object rẻ (bảng rỗng) thì qua, ~7400 thì lỗi đúng
-`ERROR: out of shared memory` / `HINT: ... max_locks_per_transaction`;
+danh nghĩa) — tạo đúng **7356 object rẻ (bảng rỗng) thì qua, 7357 thì lỗi
+đúng** `ERROR: out of shared memory` / `HINT: ... max_locks_per_transaction`;
 với partial HNSW index THẬT trên một bảng (không phải bảng rỗng), ngưỡng
-này cao hơn hẳn — qua tới ~14.600+ mới lỗi (hai loại object này KHÔNG tốn
-khoá như nhau; phần chênh lệch gấp đôi này chưa được xác minh nguyên nhân
-nên không khẳng định ở đây). Cả hai số đều CAO hơn công thức danh nghĩa
-6400, nhờ hash table của Postgres tự giãn ra ngoài kích thước danh nghĩa.
-Ở `max_locks_per_transaction=1024`: qua tới ~100.000 object rẻ, lỗi đâu đó
-100.000-150.000.
+này cao hơn hẳn — đúng **14708 thì qua, 14709 thì lỗi** (hai loại object
+này KHÔNG tốn khoá như nhau; phần chênh lệch gần gấp đôi này chưa được
+xác minh nguyên nhân nên không khẳng định ở đây). Cả hai số đều CAO hơn
+công thức danh nghĩa 6400, nhờ hash table của Postgres tự giãn ra ngoài
+kích thước danh nghĩa. Ở `max_locks_per_transaction=1024`, object rẻ:
+đúng **109382 thì qua, 109383 thì lỗi**.
 
-**Lỗi này KHÔNG chỉ xảy ra lúc restore — và đây mới là cơ chế thật của sự
-cố 2026-12-29**: ứng dụng thật tự dính vì planner khoá `AccessShareLock`
-lên MỌI index của một bảng khi lập kế hoạch truy vấn, không chỉ index
-được chọn — một session chạm `memory_units` (bảng có ~2900 index) được
-quan sát tự giữ ~2900 khoá chỉ bằng MỘT câu query. Vì vậy, số object
-riêng của dump KHÔNG đủ để quyết định có lỗi hay không: dump thật của sự
-cố (33 bảng + 2 sequence + 2969 index không-phải-constraint + 61
-constraint = 3065 object đếm được) đáng lẽ qua được công thức cũ (nửa
-6400 = 3200 > 3065), nhưng restore thật ở ĐÚNG cấu hình 64 đó vẫn lỗi —
-vì một session thật đang query `memory_units` cùng lúc giữ thêm ~2900
-khoá nữa. `check_lock_capacity` trong `restore-db.sh` (bước 5 dưới) nay
-cộng thêm số index của bảng-bận-nhất trong dump vào tổng cần so sánh
-(coi như có ÍT NHẤT một session đồng thời đang query đúng bảng đó khi
-restore chạy) — mô hình tĩnh này được chọn thay vì lấy mẫu `pg_locks`
-tại một thời điểm, vì một lần lấy mẫu không chứng minh được gì cho thời
-điểm KẾ TIẾP.
+**Lỗi này KHÔNG chỉ xảy ra lúc restore**: ứng dụng thật cũng có thể dính,
+vì planner khoá `AccessShareLock` lên MỌI index của một bảng khi lập kế
+hoạch truy vấn, không chỉ index được chọn — một session thật chạm
+`memory_units` (bảng có ~2900 index) ĐÃ từng được quan sát tự giữ ~2900
+khoá chỉ bằng MỘT câu query. Vì vậy, số object riêng của dump KHÔNG đủ để
+quyết định có lỗi hay không: dump thật của sự cố 2026-12-29 (33 bảng + 2
+sequence + 2969 index không-phải-constraint + 61 constraint = 3065 object
+đếm được) đáng lẽ qua được công thức cũ (nửa 6400 = 3200 > 3065), nhưng
+restore thật ở ĐÚNG cấu hình 64 đó vẫn lỗi. **Số session đồng thời thật
+sự đang chạm `memory_units` tại đúng thời điểm sự cố KHÔNG được ghi lại**
+— tái hiện bên dưới cho thấy nguyên nhân do concurrency là khả năng cao
+nhất khớp với triệu chứng quan sát được, không phải một cơ chế đã xác
+lập chắc chắn. `check_lock_capacity` trong `restore-db.sh` (bước 5 dưới)
+cộng thêm số index của bảng-bận-nhất trong dump vào tổng cần so sánh,
+coi như có ÍT NHẤT một session đồng thời đang query đúng bảng đó khi
+restore chạy — đây là **một heuristic thận trọng được CHỌN để chặn đúng
+cấu hình đã biết là lỗi** (xem tái hiện bên dưới cần K=10, không phải
+K=1, để mô phỏng đúng cấu hình đó), không phải khẳng định rằng một
+session đồng thời luôn luôn "đủ" trong mọi trường hợp, hay là cơ chế đã
+được xác lập của sự cố 2026-12-29. Mô hình tĩnh này được chọn thay vì lấy
+mẫu `pg_locks` tại một thời điểm, vì một lần lấy mẫu không chứng minh
+được gì cho thời điểm KẾ TIẾP.
 
 **Tái hiện bằng container scratch (2026-12-30, pgvector/pgvector:pg18,
 `max_connections=100`)**: dựng bảng "bận nhất" với 2900 partial HNSW
@@ -574,26 +582,33 @@ index thật; mở K session đồng thời, mỗi session `BEGIN; SELECT ... FR
 bảng đó rồi giữ transaction mở (mỗi session tự giữ ~2911 khoá, khớp số
 quan sát thật); đồng thời chạy MỘT transaction tạo 3000 partial HNSW
 index thật trên một bảng khác (mô phỏng restore). Ở `max_locks_per_transaction=64`:
-K=9 vẫn qua, **K=10 lỗi đúng** `ERROR: out of shared memory` /
-`HINT: ... max_locks_per_transaction` (tái hiện được hai lần liên tiếp).
-Cùng kịch bản đó ở `max_locks_per_transaction=1024`: thử tới K=95 (gần
+**K=9 vẫn qua, K=10 lỗi đúng** `ERROR: out of shared memory` /
+`HINT: ... max_locks_per_transaction` (tái hiện được hai lần liên tiếp) —
+cần MƯỜI session đồng thời, không phải một, để tái hiện đúng cấu hình đã
+biết là lỗi; đây là bằng chứng mạnh nhất hiện có cho khả năng "concurrency
+là nguyên nhân", không phải xác nhận con số session thật tại thời điểm sự
+cố. Cùng kịch bản đó ở `max_locks_per_transaction=1024`: thử tới K=95 (gần
 hết `max_connections=100` của chính container, không thể mở nhiều
-session đồng thời hơn để thử tiếp) — KHÔNG lỗi. Nói cách khác: không tìm
-được ngưỡng lỗi ở 1024 trong giới hạn kết nối thực tế có thể thử; 1024
-cho dư địa rất lớn so với 64 trong đúng kịch bản gây ra sự cố thật.
+session đồng thời hơn để thử tiếp) — KHÔNG lỗi; ngưỡng lỗi thật của 1024
+trong kịch bản này VẪN CHƯA biết, chỉ biết nó cao hơn mức có thể thử ở
+đây. Nói cách khác: 1024 cho dư địa rất lớn so với 64 trong đúng kịch bản
+gây ra sự cố thật, nhưng "rất lớn" ở đây là so với giới hạn thử nghiệm,
+không phải một con số đã đo được.
 
 Chi phí: ~54.4MB shared memory cố định lúc Postgres khởi động (đo bằng
 `pg_shmem_allocations`), không tính theo số connection hay số bank. **Đây
 là dư địa (headroom), không phải fix vĩnh viễn**: `check_lock_capacity`
 budget nửa công thức danh nghĩa 1024 × 100 = 102.400 (tức ~51.200) cho
 tổng [object của dump + index của bảng-bận-nhất] — hôm nay tổng đó
-≈ 3065 + 2902 = 5967, nên dư địa thật ≈ 51200/5967 ≈ **8-9 lần** số bank
-hiện tại (961 bank → khoảng 8500 bank thì có thể tái diễn lỗi này), THẤP
-HƠN con số 16-17 lần ước tính trước đây — vì mô hình cũ chỉ tính riêng
-dump, chưa cộng phần "ít nhất một session đồng thời" ở trên. Không phải
-vô hạn: số index tăng theo số bank. Revisit setting này (và margin trong
-`check_lock_capacity`) trước khi bank tiệm cận mốc đó, hoặc sớm hơn nếu
-số index/bank thay đổi.
+≈ 3065 + 2902 = 5967, nên công thức này bắt đầu TỪ CHỐI (không phải "lỗi
+thật sẽ xảy ra") ở mức ≈ 51200/5967 ≈ **8-9 lần** số bank hiện tại (961
+bank → khoảng 8500 bank thì CHECK NÀY bắt đầu từ chối lại — một mốc tính
+từ công thức, không phải điểm đã đo hay dự đoán lỗi thật sẽ xảy ra ở đó),
+THẤP HƠN con số 16-17 lần ước tính trước đây — vì mô hình cũ chỉ tính
+riêng dump, chưa cộng phần "ít nhất một session đồng thời" ở trên. Không
+phải vô hạn: số index tăng theo số bank. Revisit setting này (và margin
+trong `check_lock_capacity`) trước khi bank tiệm cận mốc đó, hoặc sớm hơn
+nếu số index/bank thay đổi.
 
 **Kiểm tra dung lượng/mức dùng hiện tại** (không cần dừng gì):
 ```bash
@@ -817,9 +832,12 @@ systemctl --user start hindsight-restore-drill   # chạy ngay, không đợi l�
 bin/upgrade.sh 1.2.0
 ```
 
-Thứ tự: in diff commit giữa hai tag trên GitHub (`gh api ... compare`, bỏ
-qua nếu không có `gh`) → hỏi xác nhận → **pull image đích** (CHƯA đổi gì
-trên đĩa — pull lỗi thì không có gì phải rollback) → **dừng `hindsight`**
+Thứ tự: **kiểm dung lượng bảng khoá của DB ĐANG CHẠY** (catalog thật, chưa
+có dump nào — xem §6 "Lock-table capacity"; từ chối ngay ở đây, TRƯỚC khi
+pull/dừng/backup bất cứ gì, nếu catalog hiện tại đã vượt ngưỡng) → in diff
+commit giữa hai tag trên GitHub (`gh api ... compare`, bỏ qua nếu không có
+`gh`) → hỏi xác nhận → **pull image đích** (CHƯA đổi gì trên đĩa — pull lỗi
+thì không có gì phải rollback) → **dừng `hindsight`**
 (giữ `db` sống) → **backup local** (bắt buộc — đây là bản dump duy nhất
 dùng để rollback) → best-effort snapshot R2 `6h` của đúng bản đó → bump
 `version.env` → `up -d` → chờ `/health` tối đa 5 phút.
@@ -850,6 +868,14 @@ bin/restore-db.sh --yes --no-start <bản dump pre-upgrade>
 bin/hs up -d
 bin/hs ready
 ```
+
+**Nếu bước `restore-db.sh` ở trên từ chối với lỗi dung lượng bảng khoá
+(`max_locks_per_transaction`):** `hindsight` đã dừng sẵn rồi, nên thêm
+`--lock-capacity-warn-only` ngay sau `--yes --no-start` để tiếp tục bất
+chấp con số ước tính đó (import thử bắt buộc + restore trong một
+transaction duy nhất vẫn bảo vệ dữ liệu như thường, không phụ thuộc flag
+này) — chính `upgrade.sh` đã kiểm cùng một DB này ở bước đầu tiên của nó,
+TRƯỚC khi đụng gì, nên con số ước tính không phải thông tin mới tại đây.
 
 **Vì sao phải restore DB khi rollback:** Hindsight chạy migration khi
 khởi động (`HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP`, mặc định bật, migration

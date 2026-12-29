@@ -23,6 +23,7 @@ cp "$SS/bin/restore-db.sh" "$WORKDIR/bin/restore-db.sh"
 cp "$SS/bin/lib/env.sh" "$WORKDIR/bin/lib/env.sh"
 cp "$SS/bin/lib/dump.sh" "$WORKDIR/bin/lib/dump.sh"
 cp "$SS/bin/lib/lock.sh" "$WORKDIR/bin/lib/lock.sh"
+cp "$SS/bin/lib/lock_capacity.sh" "$WORKDIR/bin/lib/lock_capacity.sh"
 chmod +x "$WORKDIR/bin/restore-db.sh"
 
 LIVE_DB=hindsight_db

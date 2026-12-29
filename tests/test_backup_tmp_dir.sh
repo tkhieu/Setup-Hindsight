@@ -16,7 +16,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$TMP/bin/lib"
 cp "$SS/bin/backup-r2.sh" "$SS/bin/restore-db.sh" "$TMP/bin/"
-cp "$SS/bin/lib/dump.sh" "$SS/bin/lib/lock.sh" "$SS/bin/lib/env.sh" "$TMP/bin/lib/"
+cp "$SS/bin/lib/dump.sh" "$SS/bin/lib/lock.sh" "$SS/bin/lib/env.sh" "$SS/bin/lib/lock_capacity.sh" "$TMP/bin/lib/"
 chmod +x "$TMP/bin/backup-r2.sh" "$TMP/bin/restore-db.sh"
 
 cat > "$TMP/bin/hs" <<'EOF'

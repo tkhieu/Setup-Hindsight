@@ -220,16 +220,41 @@ dump_tmp_mktemp_template() {  # dump_tmp_mktemp_template <dir> <prefix>
 #      side and the literal ".partial" suffix (plus the same
 #      regular-file/own-user checks) on the other.
 #
+# The ONE place that decides a candidate path is safe to remove, shared by
+# sweep_stale_dump_tmp below (a glob of possibly many stale files from a
+# PREVIOUS run) and bin/restore-db.sh's own cleanup of rclone's ".partial"
+# sibling for the CURRENT run's $TMP (previously its own separate, looser
+# `rm -f` with none of these checks) -- both now apply the exact same
+# rules instead of one path trusting the glob alone. Never follows a
+# symlink, never touches anything that is not a plain regular file, never
+# touches a file this user does not own, and a failed `rm` only warns
+# (never aborts the caller under `set -e`). An empty glob match (the
+# caller's `for` loop iterating over its own unexpanded pattern string, or
+# any other path that simply doesn't exist) is silently a no-op, not an
+# error. Always returns 0.
+safe_rm_dump_file() {  # safe_rm_dump_file <path>
+  local f="$1"
+  # `-L` alongside `-e` so a dangling symlink (which fails `-e`) is still
+  # recognized as a real directory entry, not silently treated as "no such
+  # path", right before the next check skips it anyway for being a
+  # symlink.
+  [ -e "$f" ] || [ -L "$f" ] || return 0
+  if [ -L "$f" ] || [ ! -f "$f" ]; then
+    return 0
+  fi
+  [ -O "$f" ] || return 0
+  rm -f -- "$f" || echo "WARNING: could not remove stale dump temp file '$f'" >&2
+  return 0
+}
+
 # Deliberately the narrowest possible blast radius, and deliberately never
 # lets a skip or a single failure abort the caller: only inside the given
 # directory (never backups/ itself); only names matching this checkout's
 # exact prefix AND one of the two shapes above -- e.g. a same-prefixed
 # "<prefix>.notes" file is never a candidate, because its tail isn't
-# either shape; a symlink, directory, or anything else that is not a
-# plain regular file is silently skipped, not followed or removed; only
-# files this user owns are candidates at all; and a failed `rm` on one of
-# OUR OWN files prints a warning and moves on instead of aborting the
-# whole backup/restore run under `set -e`. This function always returns 0.
+# either shape; everything else about whether one specific candidate is
+# actually safe to remove is safe_rm_dump_file's call, not this function's
+# own. This function always returns 0.
 sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
   local dir="$1" prefix="$2" glob_x f
   [ -d "$dir" ] || return 0
@@ -243,17 +268,170 @@ sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
   # sweeping nothing at all.
   # shellcheck disable=SC2231  # intentional unquoted glob, see comment above
   for f in "$dir/$prefix".$glob_x.sql.gz "$dir/$prefix".$glob_x.sql.gz.*.partial; do
-    # An empty glob match leaves $f as the literal, unexpanded pattern.
-    # `-L` alongside `-e` so a dangling symlink (which fails `-e`) is still
-    # recognized as a real directory entry, not silently skipped as "no
-    # match", right before the next check skips it anyway for being a
-    # symlink.
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    if [ -L "$f" ] || [ ! -f "$f" ]; then
-      continue
-    fi
-    [ -O "$f" ] || continue
-    rm -f -- "$f" || echo "WARNING: could not remove stale dump temp file '$f'" >&2
+    safe_rm_dump_file "$f"
   done
   return 0
+}
+
+# count_dump_lock_objects <dump-file> -- prints exactly two lines on
+# success (NEEDED then BUSIEST, both non-negative integers) and returns 0;
+# on ANY decompression or parse failure, prints an error to stderr and
+# returns 1 instead -- never silently prints something that could be read
+# as "0 objects, ok" for a stream this could not actually read all the way
+# through, which is exactly the failure mode that would otherwise let a
+# corrupt/truncated dump skip this check entirely.
+#
+# A single streaming pass (awk) over the WHOLE decompressed dump, memory
+# bounded by the number of DISTINCT tables that have at least one index,
+# never by dump size or by how long any one line is: every byte of a
+# `COPY ... FROM stdin;` block's data (up to its own `\.` terminator) and
+# every dollar-quoted function/procedure body (up to its OWN matching
+# `$tag$`/`$$` terminator -- pg_dump always closes what it opened with the
+# identical tag) is skipped outright, never evaluated against the
+# DDL/COPY patterns below -- so a free-text data row or a function body
+# that happens to CONTAIN text shaped like `CREATE INDEX ...` or
+# `COPY ... FROM stdin;` is never counted as one. Hindsight stores
+# arbitrary free text in memory_units, so this is reachable, not
+# theoretical.
+#
+# The table an index belongs to is found by walking its CREATE INDEX line
+# character-by-character from the start -- CREATE, optional UNIQUE,
+# INDEX, the index name, ON, optional ONLY, then the table name -- never
+# by a regex assuming the index name has no embedded space and ends at the
+# first one. Confirmed against a REAL pg_dump (pgvector/pgvector:pg18,
+# 2026-12-30) of a schema built to exercise exactly this: a quoted index
+# name containing a space, a schema name containing a space, a table name
+# with embedded doubled double-quotes, and a partitioned table (pg_dump
+# really does emit `CREATE INDEX idx ON ONLY schema.parent ...` for one) --
+# every one of those is attributed to the correct table, not to "ONLY" or
+# to a truncated fragment of a quoted name.
+count_dump_lock_objects() {  # count_dump_lock_objects <dump-file>
+  local dump="$1" out rc
+  # `set -o pipefail` inside this command substitution's OWN subshell (it
+  # never leaks to the caller) makes $? below reflect gunzip's exit code
+  # too, not just awk's -- without it, a failed gunzip piped into an awk
+  # that still exits 0 on the resulting empty input would be invisible to
+  # a caller that hasn't separately turned pipefail on for itself, which
+  # is exactly the "silently becomes 0 objects, ok" failure mode this
+  # function exists to avoid.
+  out="$(set -o pipefail; gunzip -c "$dump" 2>/dev/null | awk '
+    BEGIN { needed = 0; in_copy = 0; dollartag = "" }
+
+    function parse_ident(line, start,    i, n, ch, out) {
+      n = length(line)
+      i = start
+      while (i <= n && substr(line, i, 1) == " ") i++
+      out = ""
+      while (i <= n) {
+        ch = substr(line, i, 1)
+        if (ch == "\"") {
+          out = out ch
+          i++
+          while (i <= n) {
+            ch = substr(line, i, 1)
+            out = out ch
+            i++
+            if (ch == "\"") {
+              if (substr(line, i, 1) == "\"") {
+                out = out "\""
+                i++
+                continue
+              } else {
+                break
+              }
+            }
+          }
+        } else if (ch == ".") {
+          out = out ch
+          i++
+        } else if (ch ~ /[A-Za-z0-9_$]/) {
+          out = out ch
+          i++
+        } else {
+          break
+        }
+      }
+      return out
+    }
+
+    function extract_index_table(line,    i, tag) {
+      i = 8
+      if (substr(line, i, 7) == "UNIQUE ") i += 7
+      if (substr(line, i, 6) != "INDEX ") return ""
+      i += 6
+      tag = parse_ident(line, i)
+      if (tag == "") return ""
+      i += length(tag)
+      while (substr(line, i, 1) == " ") i++
+      if (substr(line, i, 3) != "ON ") return ""
+      i += 3
+      while (substr(line, i, 1) == " ") i++
+      if (substr(line, i, 5) == "ONLY ") {
+        i += 5
+        while (substr(line, i, 1) == " ") i++
+      }
+      tag = parse_ident(line, i)
+      return tag
+    }
+
+    {
+      line = $0
+
+      if (in_copy) {
+        if (line == "\\.") in_copy = 0
+        next
+      }
+      if (dollartag != "") {
+        if (index(line, dollartag) > 0) dollartag = ""
+        next
+      }
+
+      if (match(line, /\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$/)) {
+        tagtxt = substr(line, RSTART, RLENGTH)
+        cnt = 0
+        rest = line
+        while ((p = index(rest, tagtxt)) > 0) {
+          cnt++
+          rest = substr(rest, p + length(tagtxt))
+        }
+        if (cnt % 2 == 1) {
+          dollartag = tagtxt
+          next
+        }
+      }
+
+      if (line ~ /^COPY .*FROM stdin;$/) {
+        in_copy = 1
+        next
+      }
+
+      if (line ~ /^CREATE TABLE /) { needed++; next }
+      if (line ~ /^CREATE SEQUENCE /) { needed++; next }
+      if (line ~ /^    ADD CONSTRAINT /) { needed++; next }
+      if (line ~ /^CREATE INDEX /) {
+        needed++
+        t = extract_index_table(line)
+        if (t != "") tbl[t]++
+        next
+      }
+      if (line ~ /^CREATE UNIQUE INDEX /) {
+        needed++
+        t = extract_index_table(line)
+        if (t != "") tbl[t]++
+        next
+      }
+    }
+
+    END {
+      busiest = 0
+      for (k in tbl) if (tbl[k] > busiest) busiest = tbl[k]
+      print needed
+      print busiest
+    }
+  ')" || rc=$?
+  if [ "${rc:-0}" -ne 0 ]; then
+    echo "ERROR: could not decompress/parse '$dump' to estimate lock-table usage (gunzip/awk pipeline exited $rc) -- refusing rather than silently treating this as zero objects needed" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
 }

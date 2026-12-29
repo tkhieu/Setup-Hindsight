@@ -1,14 +1,19 @@
 #!/bin/sh
 # A single-transaction restore accumulates a lock for every object the
 # dump creates (see check_lock_capacity's own comment in bin/restore-db.sh
-# and compose.yaml's own comment on db.command for the measured numbers):
-# at the pgvector image's default max_locks_per_transaction (64) a real
-# scratch Postgres of the same major version fails with "out of shared
-# memory" well under this schema's own object count. This locks in that
-# compose.yaml's db service raises max_locks_per_transaction well above
-# that default via its own `command:`, without replacing the image's
-# normal entrypoint/startup (no entrypoint: override). Static parse
-# only — does not invoke docker.
+# and compose.yaml's own comment on db.command for the measured numbers).
+# The dump's OWN object count alone is not what makes 64 fail for this
+# schema -- measured in a scratch container, 64 tolerates up to 7356
+# plain objects, or up to 14708 real HNSW indexes on one table, well
+# above this schema's ~3065 objects. What pushes the real restore over is
+# the ADDED live-concurrency term (a concurrent session querying the
+# dump's busiest table locks every one of its indexes too, on top of the
+# import's own locks) -- reproduced directly at exactly this config in
+# tests/test_restore_lock_capacity_live_concurrency.sh. This test only
+# locks in that compose.yaml's db service raises max_locks_per_transaction
+# well above the pgvector image's default (64) via its own `command:`,
+# without replacing the image's normal entrypoint/startup (no entrypoint:
+# override). Static parse only — does not invoke docker.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
