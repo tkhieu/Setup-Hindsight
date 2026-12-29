@@ -135,6 +135,18 @@ do_cleanup_restore() {  # do_cleanup_restore <incoming-status> -- returns the (p
     echo "ERROR: removing temporary dump $TMP failed" >&2
     status=1
   fi
+  # rclone's own temp file for the R2 fetch below ("$TMP.<suffix>.partial",
+  # see the fetch step's comment) -- removed on EVERY exit path, not only a
+  # clean one, so a fetch interrupted by one of the signals this script
+  # traps never leaves it behind for sweep_stale_dump_tmp to find on the
+  # NEXT run. The glob is safe unquoted here (unlike the general sweep in
+  # bin/lib/dump.sh, which globs an unverified directory for files that
+  # might be OURS): $TMP is this run's own just-mktemp'd, uniquely-named
+  # path, so nothing else can match it.
+  if [ -n "$TMP" ]; then
+    # shellcheck disable=SC2086,SC2035  # intentional unquoted glob, see above
+    rm -f $TMP.*.partial || true
+  fi
   if [ "$DRILL" = 1 ] && [ "$status" -eq 0 ]; then
     echo
     echo "Drill OK — $TRIAL_DB dropped."
@@ -187,6 +199,19 @@ chmod 600 "$TMP"
 if [ -n "$R2_KEY" ]; then
   say "Fetching r2:$R2_BUCKET/$R2_KEY"
   "$RCLONE" copyto "r2:$R2_BUCKET/$R2_KEY" "$TMP"
+  # rclone's local backend does not write $TMP directly: confirmed
+  # empirically against the pinned build (rclone-current-linux-*, per
+  # bin/install-systemd.sh; verified on v1.76.1), it writes a SEPARATE file
+  # ("$TMP.<8-char-suffix>.partial", mode 644 or whatever THIS process's
+  # umask yields -- not $TMP's own pre-existing mode) and renames that OVER
+  # $TMP on success. The rename replaces $TMP's permission bits with the
+  # partial file's, so the `chmod 600` above (before the fetch) does NOT
+  # carry through to the final fetched file -- under this script's own
+  # umask it is silently re-exposed as group/world-readable the moment the
+  # fetch finishes, not just during it. Re-asserting 600 here, after the
+  # fetch, is required for the dump to actually stay 0600 throughout, not
+  # just up to the point the fetch starts.
+  chmod 600 "$TMP"
 else
   say "Using local file $LOCAL_PATH"
   cp "$LOCAL_PATH" "$TMP"
@@ -272,6 +297,116 @@ trial_import_and_check() {
   check_core_tables "$TRIAL_DB"
 }
 
+# Shared by --drill and the real restore (called below, before either
+# branch's own trial_import_and_check): bin/restore-db.sh never drops -1
+# (see step 10) -- every CREATE TABLE/INDEX/SEQUENCE and every PRIMARY
+# KEY/UNIQUE constraint the dump creates takes its own lock for the rest
+# of that ONE transaction, never released until it commits or the whole
+# thing rolls back. Measured on a scratch pgvector/pgvector:pg18
+# container at this host's compose.yaml defaults (max_locks_per_transaction
+# 64, max_connections 100): a single-transaction import creating ~14600+
+# such objects on one table fails with the exact error this check guards
+# against; comfortably below that (~7200) it succeeds — see compose.yaml's
+# own comment on db.command for the full numbers. This is a cheap proxy
+# for that real failure, so a dump that is plainly too big for the
+# CURRENTLY CONFIGURED setting is refused with a clear reason before
+# anything is imported, rather than failing deep into (or after) the
+# trial import — or, worse, while the live app is also querying the same
+# tables (see compose.yaml again: a handful of concurrent queries against
+# a table with thousands of indexes can exhaust the same shared lock
+# table on its own, with no restore running at all).
+check_lock_capacity() {  # check_lock_capacity <dump-file>
+  local dump="$1" needed mlpt maxconn maxprep capacity margin_divisor=2 v
+  # Every top-level CREATE TABLE/INDEX/SEQUENCE statement pg_dump emits
+  # starts at column 0 on its own line; a PRIMARY KEY/UNIQUE constraint is
+  # instead "ALTER TABLE ONLY ...\n    ADD CONSTRAINT ..." (confirmed
+  # against a real pg_dump of this schema) — the four-space-indented
+  # continuation line is what's matched for those, not the ALTER TABLE
+  # line itself (which also fires harmlessly for OWNER/comment-only ALTER
+  # TABLE statements that lock an EXISTING, already-counted table, not a
+  # new object, and would make this an overcount rather than the intended
+  # conservative-but-realistic estimate). `grep -c` drains the whole
+  # stream either way, so this stays bounded in memory regardless of dump
+  # size; `|| true` only guards grep's own "zero matches" exit status (1),
+  # which would otherwise trip `set -e` even though $needed is still
+  # correctly "0" (a fresh install's dump, with no indexes yet).
+  needed="$(gunzip -c "$dump" 2>/dev/null \
+    | grep -c -E '^CREATE (TABLE|SEQUENCE|(UNIQUE )?INDEX)\b|^    ADD CONSTRAINT\b' \
+    || true)"
+  [ -n "$needed" ] || needed=0
+  # A dump creating literally nothing new (e.g. a genuinely fresh,
+  # schema-less install — HINDSIGHT_DRILL_MIN_ROWS=0's own use case)
+  # cannot exhaust the lock table on its own no matter how small the
+  # current setting is: skip querying it at all, rather than refuse (or
+  # need a reachable db with these exact GUCs) for a dump this trivial.
+  [ "$needed" -gt 0 ] || return 0
+
+  mlpt="$("$HS" exec -T db psql -U "$DB_USER" -d postgres -tAc 'show max_locks_per_transaction' 2>/dev/null | tr -d '[:space:]')"
+  maxconn="$("$HS" exec -T db psql -U "$DB_USER" -d postgres -tAc 'show max_connections' 2>/dev/null | tr -d '[:space:]')"
+  maxprep="$("$HS" exec -T db psql -U "$DB_USER" -d postgres -tAc 'show max_prepared_transactions' 2>/dev/null | tr -d '[:space:]')"
+  # Checked individually, never as a concatenated "$mlpt$maxconn$maxprep"
+  # string — concatenating first would let one empty value hide behind
+  # another's valid digits (e.g. mlpt="" + maxconn="100" + maxprep="0"
+  # reads back as the all-digit "1000").
+  for v in mlpt maxconn maxprep; do
+    case "${!v}" in
+      '' | *[!0-9]*)
+        echo "ERROR: could not read a valid $v setting from db (got '${!v}') — cannot check lock-table capacity before this restore" >&2
+        return 1
+        ;;
+    esac
+  done
+  capacity=$(( mlpt * (maxconn + maxprep) ))
+
+  # Only half of the nominal capacity is budgeted to THIS dump's own
+  # objects: the other half is headroom for the live app's own concurrent
+  # queries against the restored tables while the restore runs, and for
+  # whatever else is already holding locks on this server. This is
+  # deliberately the plain, documented max_locks_per_transaction x
+  # (max_connections + max_prepared_transactions) formula, not the larger
+  # figure this change's own measurement found Postgres will actually
+  # tolerate in practice (compose.yaml) — the gap between the two IS the
+  # margin, not a reason to shrink it further.
+  if [ "$needed" -gt "$(( capacity / margin_divisor ))" ]; then
+    cat >&2 <<MSG
+ERROR: this dump creates ~$needed tables/indexes/sequences/constraints —
+more than half of max_locks_per_transaction ($mlpt) x (max_connections
+($maxconn) + max_prepared_transactions ($maxprep)) = $capacity lock-table
+slots. Importing it in one transaction (required for restore atomicity —
+see this script's own comment on -1 below) risks "out of shared memory" /
+"You might need to increase max_locks_per_transaction", for this restore
+or for the live app's own queries against the restored tables afterward.
+
+Raise max_locks_per_transaction in compose.yaml (db service — see its own
+comment there), then recreate the db container (bin/hs up -d db) and
+retry. Refusing before the trial import; nothing has been touched.
+MSG
+    return 1
+  fi
+}
+
+# ---- 3. ensure db is up (NOT the app) — shared by --drill and the real
+# restore below, both of which need it for the check and the trial import
+# that follow. A truly cold restore (fresh server, nothing ever started,
+# or recovering after a crash with nothing up) would otherwise fail right
+# here: `hs exec` into a stopped/nonexistent db container errors out
+# before anything is even attempted. `up -d db` is idempotent either way
+# — a no-op if db is already running (as it normally is when --drill runs
+# against a live stack).
+say "Ensuring db is up (hindsight itself is untouched for now)"
+"$HS" up -d db
+for _ in $(seq 1 30); do
+  "$HS" exec -T db pg_isready -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1 && break
+  sleep 1
+done
+"$HS" exec -T db pg_isready -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1 \
+  || { echo "ERROR: db did not become ready" >&2; exit 1; }
+
+# ---- 4. lock-capacity preflight — before ANY trial import, drill or real -
+say "Checking lock-table capacity against this dump's size"
+check_lock_capacity "$TMP" || exit 1
+echo "    ok"
+
 if [ "$DRILL" = 1 ]; then
   # ---- drill: restore into a throwaway DB; real DB/app untouched ---------
   trial_import_and_check || exit 1
@@ -336,22 +471,7 @@ if [ "$DRILL" = 1 ]; then
   exit 0
 fi
 
-# ---- 3. ensure db is up (NOT the app) — needed for the trial import below -
-# A truly cold restore (fresh server, nothing ever started, or recovering
-# after a crash with nothing up) would otherwise fail right here: `hs exec`
-# into a stopped/nonexistent db container errors out before anything is
-# even attempted. `up -d db` is idempotent either way — a no-op if db is
-# already running.
-say "Ensuring db is up (hindsight itself is untouched for now)"
-"$HS" up -d db
-for _ in $(seq 1 30); do
-  "$HS" exec -T db pg_isready -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1 && break
-  sleep 1
-done
-"$HS" exec -T db pg_isready -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1 \
-  || { echo "ERROR: db did not become ready" >&2; exit 1; }
-
-# ---- 4. mandatory trial import — before ANYTHING destructive --------------
+# ---- 5. mandatory trial import — before ANYTHING destructive --------------
 # A gzip-valid, structurally-plausible dump can still be invalid SQL (or SQL
 # that imports but is missing core tables) — the only way to know for sure
 # is to actually import it. This runs the exact same check --drill does,
@@ -377,14 +497,14 @@ if ! "$HS" exec -T db dropdb -U "$DB_USER" --if-exists "$TRIAL_DB"; then
 fi
 TRIAL_CREATED=0
 
-# ---- 5. confirm -------------------------------------------------------------
+# ---- 6. confirm -------------------------------------------------------------
 echo
 echo "About to REPLACE database '$DB_NAME' from: ${R2_KEY:-$LOCAL_PATH}"
 if [ "$YES" != 1 ]; then
   ask "Continue?" || { echo "aborted (nothing changed)."; exit 1; }
 fi
 
-# ---- 6. stop hindsight and verify it's actually stopped --------------------
+# ---- 7. stop hindsight and verify it's actually stopped --------------------
 # Stopped BEFORE the backup below, not after: backing up first would leave
 # a window where a write lands after the dump but before the app actually
 # stops — gone for good the moment the next step drops the database, and
@@ -399,19 +519,19 @@ if printf '%s\n' "$running_services" | grep -qx hindsight; then
   exit 1
 fi
 
-# ---- 7. local backup — must succeed, or the whole script aborts here ------
+# ---- 8. local backup — must succeed, or the whole script aborts here ------
 say "Local backup (pre-restore) — required before touching anything"
 backup_out="$("$CONFIG_DIR/bin/backup.sh" pre-restore)"
 echo "$backup_out"
 PRE_RESTORE_DUMP="$(env_get <(printf '%s\n' "$backup_out") BACKUP_PREFIX)-db.sql.gz"
 
-# ---- 8. recreate the database -----------------------------------------------
+# ---- 9. recreate the database -----------------------------------------------
 say "Recreating database $DB_NAME"
 "$HS" exec -T db psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d postgres \
   -c "DROP DATABASE IF EXISTS $DB_NAME WITH (FORCE);" \
   -c "CREATE DATABASE $DB_NAME OWNER $DB_USER;"
 
-# ---- 9. restore --------------------------------------------------------------
+# ---- 10. restore --------------------------------------------------------------
 # Already proven to import cleanly by the trial above — this should not
 # fail, but the same careful handling (single transaction, no silent
 # partial state) applies regardless.

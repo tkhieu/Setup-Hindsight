@@ -198,28 +198,51 @@ dump_tmp_mktemp_template() {  # dump_tmp_mktemp_template <dir> <prefix>
 # checkout-specific <name-prefix> (see dump_tmp_name_prefix above), not
 # just this process's own lock.
 #
+# Two name shapes are swept, both covered by the SAME per-file safety
+# checks below:
+#   1. <prefix>.XXXXXX.sql.gz            -- the dump file itself
+#   2. <prefix>.XXXXXX.sql.gz.*.partial  -- rclone's own temp file for
+#      bin/restore-db.sh's R2 fetch (`rclone copyto r2:... $TMP`). Confirmed
+#      empirically against the pinned build (rclone-current-linux-*, per
+#      bin/install-systemd.sh; verified on v1.76.1): rclone's local backend
+#      never writes the destination in place -- it writes a SEPARATE file
+#      named "$TMP.<8-char-suffix>.partial" (mode 644, or whatever the
+#      fetching process's umask yields, regardless of $TMP's own
+#      pre-existing mode) alongside $TMP, then renames that OVER $TMP on
+#      success. A SIGKILL mid-fetch can leave this ".partial" sibling
+#      behind -- same as $TMP itself, it doesn't match the OLD sweep's
+#      exact-shape glob (the trailing ".partial" and its random suffix
+#      aren't part of dump_tmp_mktemp_template's shape), so it was never a
+#      sweep candidate before this. The suffix's exact length/charset is
+#      rclone-version behavior, not a documented contract, so it's matched
+#      with a plain `*` here rather than a fixed-width class -- still
+#      scoped tightly by the exact <prefix>.XXXXXX.sql.gz prefix on one
+#      side and the literal ".partial" suffix (plus the same
+#      regular-file/own-user checks) on the other.
+#
 # Deliberately the narrowest possible blast radius, and deliberately never
 # lets a skip or a single failure abort the caller: only inside the given
 # directory (never backups/ itself); only names matching this checkout's
-# exact prefix AND the exact generated-name shape (dump_tmp_mktemp_template
-# above) -- e.g. a same-prefixed "<prefix>.notes" file is never a
-# candidate, because its tail isn't the shape mktemp actually produces; a
-# symlink, directory, or anything else that is not a plain regular file is
-# silently skipped, not followed or removed; only files this user owns are
-# candidates at all; and a failed `rm` on one of OUR OWN files prints a
-# warning and moves on instead of aborting the whole backup/restore run
-# under `set -e`. This function always returns 0.
+# exact prefix AND one of the two shapes above -- e.g. a same-prefixed
+# "<prefix>.notes" file is never a candidate, because its tail isn't
+# either shape; a symlink, directory, or anything else that is not a
+# plain regular file is silently skipped, not followed or removed; only
+# files this user owns are candidates at all; and a failed `rm` on one of
+# OUR OWN files prints a warning and moves on instead of aborting the
+# whole backup/restore run under `set -e`. This function always returns 0.
 sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
   local dir="$1" prefix="$2" glob_x f
   [ -d "$dir" ] || return 0
   glob_x="$(printf '%s' "$DUMP_TMP_MKTEMP_X" | sed 's/./?/g')"
   # "$dir/$prefix" quoted (dir/prefix can contain nothing glob-relevant,
-  # but quoting is still correct practice) -- $glob_x deliberately left
-  # UNQUOTED: it is nothing but literal '?' characters, and quoting them
-  # would suppress the very pathname expansion this loop depends on,
-  # silently turning every iteration into "no file is named exactly
-  # this literal pattern" and sweeping nothing at all.
-  for f in "$dir/$prefix".$glob_x.sql.gz; do
+  # but quoting is still correct practice) -- $glob_x and the trailing
+  # `*` are deliberately left UNQUOTED: they are nothing but literal '?'/
+  # '*' pathname-expansion characters, and quoting them would suppress
+  # the very expansion this loop depends on, silently turning every
+  # iteration into "no file is named exactly this literal pattern" and
+  # sweeping nothing at all.
+  # shellcheck disable=SC2231  # intentional unquoted glob, see comment above
+  for f in "$dir/$prefix".$glob_x.sql.gz "$dir/$prefix".$glob_x.sql.gz.*.partial; do
     # An empty glob match leaves $f as the literal, unexpanded pattern.
     # `-L` alongside `-e` so a dangling symlink (which fails `-e`) is still
     # recognized as a real directory entry, not silently skipped as "no

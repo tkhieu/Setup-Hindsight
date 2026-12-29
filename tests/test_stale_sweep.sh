@@ -66,6 +66,25 @@ printf 'a file inside the matching-named directory, must survive too' > "$OURS_D
 OURS_NOTES="$SHARED_DIR/$PREFIX_A.notes"
 printf 'a note, not a generated dump file, despite sharing our prefix' > "$OURS_NOTES"
 
+# rclone's own temp file for restore-db.sh's R2 fetch (confirmed
+# empirically against the pinned build, v1.76.1: "$TMP.<8-char-suffix>.
+# partial") can be the ONLY thing left behind by a SIGKILL mid-fetch --
+# $TMP itself may never even have existed as a renamed-into-place file.
+# Matches our prefix AND the dump shape, with a trailing partial suffix:
+# must be swept.
+OURS_STALE_PARTIAL="$SHARED_DIR/$PREFIX_A.LEFTO2.sql.gz.a1b2c3d4.partial"
+printf 'partially-fetched bytes from a SIGKILLed run of checkout A' > "$OURS_STALE_PARTIAL"
+
+# Another checkout's own in-flight partial, sharing the shared directory --
+# must never be swept by a sweep scoped to checkout A's prefix.
+OTHER_CHECKOUT_PARTIAL="$SHARED_DIR/$PREFIX_B.ACTIVE2.sql.gz.deadbeef.partial"
+printf 'checkout B dump still being fetched' > "$OTHER_CHECKOUT_PARTIAL"
+
+# Shares our prefix, but the dump-shaped part itself is wrong (missing the
+# .sql.gz before .partial) -- must never look like a candidate either.
+OURS_WRONG_SHAPE_PARTIAL="$SHARED_DIR/$PREFIX_A.LEFTO3.partial"
+printf 'wrong shape, not a real dump-shaped partial' > "$OURS_WRONG_SHAPE_PARTIAL"
+
 # The call itself: under `set -eu`, if sweep_stale_dump_tmp ever returned
 # non-zero because it SKIPPED one of the entries above (the symlink, the
 # dangling symlink, or the directory), this line would abort the whole
@@ -82,6 +101,9 @@ sweep_stale_dump_tmp "$SHARED_DIR" "$PREFIX_A"
 [ -d "$OURS_DIRECTORY" ] || { echo "FAIL: swept a directory matching our own prefix: $OURS_DIRECTORY"; exit 1; }
 [ -e "$OURS_DIRECTORY/inner-file" ] || { echo "FAIL: sweep reached inside a matching-named directory: $OURS_DIRECTORY/inner-file"; exit 1; }
 [ -e "$OURS_NOTES" ] || { echo "FAIL: swept a same-prefixed file that is not shaped like a generated dump (*.notes): $OURS_NOTES"; exit 1; }
+[ ! -e "$OURS_STALE_PARTIAL" ] || { echo "FAIL: our own stale rclone .partial leftover '$OURS_STALE_PARTIAL' was not swept"; exit 1; }
+[ -e "$OTHER_CHECKOUT_PARTIAL" ] || { echo "FAIL: swept another checkout's in-flight .partial file: $OTHER_CHECKOUT_PARTIAL"; exit 1; }
+[ -e "$OURS_WRONG_SHAPE_PARTIAL" ] || { echo "FAIL: swept a .partial file whose non-suffix part is not shaped like a generated dump: $OURS_WRONG_SHAPE_PARTIAL"; exit 1; }
 
 # ============================================================================
 # Part 1b: dump_tmp_checkout_id must be collision-resistant. The library

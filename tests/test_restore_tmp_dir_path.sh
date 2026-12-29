@@ -39,10 +39,15 @@ case "\$1" in
     if [ -z "\$db" ]; then
       for a in "\$@"; do db="\$a"; done
     fi
-    if [ "\$db" = "$LIVE_DB" ]; then
-      echo "fake-hs: VIOLATION: touched live db '$LIVE_DB'" >&2
-      exit 9
-    fi
+    case "\$*" in
+      *pg_isready*) : ;;  # read-only readiness check -- restore-db.sh's shared "ensure db is up" preflight (now run for --drill too) issues this against the live db NAME, which is fine; it never mutates anything
+      *)
+        if [ "\$db" = "$LIVE_DB" ]; then
+          echo "fake-hs: VIOLATION: touched live db '$LIVE_DB'" >&2
+          exit 9
+        fi
+        ;;
+    esac
     has_stdin=0
     prev=""
     for a in "\$@"; do

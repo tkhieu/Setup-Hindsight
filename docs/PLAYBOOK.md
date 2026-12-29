@@ -521,7 +521,7 @@ thật và diễn tập đều đi qua nó.
 container PHẢI được tạo lại một lần để áp dụng.** Mặc định Docker (64MiB)
 không đủ: thử thật trên server (2026-11-11), `--drill` một bản dump
 ~1.3GB bị lỗi `could not resize shared memory segment ... No space left
-on device` (`docker logs hindsight-db-1`) — import thử (bước 5 dưới) và
+on device` (`docker logs hindsight-db-1`) — import thử (bước 6 dưới) và
 restore thật đi qua CÙNG container `db`, cùng giới hạn, nên restore thật
 hỏng y vậy. `dynamic_shared_memory_type=posix` dùng `/dev/shm` cho DSM
 segment của parallel worker; `max_parallel_maintenance_workers=2` nghĩa
@@ -530,9 +530,47 @@ vượt hẳn mặc định 64MiB. `/dev/shm` là tmpfs, 256m chỉ tốn RAM th
 nó được dùng (restore/maintenance), không tốn gì khi rảnh — an toàn trên
 RAM hạn chế của server này (xem `docs/RUNBOOK.md` §0).
 
+⚠️ **`db` cần `max_locks_per_transaction=1024` trong `compose.yaml` (đã có
+từ bản này, qua `command:` của service `db`) — container PHẢI được tạo lại
+một lần để áp dụng, GUC này chỉ đọc được lúc Postgres khởi động.** Restore
+chạy `psql -1` (một transaction duy nhất — xem bước 12 dưới): mỗi
+`CREATE TABLE`/`INDEX`/`SEQUENCE` và mỗi `ADD CONSTRAINT` trong dump giữ
+một khoá tới hết transaction đó, không nhả ra cho tới khi commit. Đo thật
+trên scratch Postgres cùng major version (pgvector/pgvector:pg18, 2026-12):
+mặc định `max_locks_per_transaction=64` (tức `64 × (100 + 0) = 6400` khoá
+danh nghĩa) — import MỘT transaction tạo ~14.600+ partial HNSW index thật
+trên một bảng thì lỗi đúng
+`ERROR: out of shared memory` / `HINT: ... max_locks_per_transaction`;
+~7200 object rẻ (bảng rỗng) thì qua, ~7400 thì lỗi — tức khả năng THẬT lớn
+hơn công thức danh nghĩa nhờ hash table Postgres tự giãn, nhưng
+`check_lock_capacity` trong `restore-db.sh` (bước 5 dưới) cố tình dùng công
+thức danh nghĩa, bảo thủ hơn, không dùng số đo lớn hơn này. Ở
+`max_locks_per_transaction=1024`: qua tới ~100.000 object, lỗi đâu đó
+100.000-150.000 — dư địa tăng khoảng 16-17 lần so với ~3000 index hiện tại
+của schema (961 bank × ~3 index HNSW/bank partial trên `memory_units`).
+Đây là **dư địa (headroom), không phải fix vĩnh viễn**: số index tăng theo
+số bank, nên khả năng lỗi này vẫn có thể tái diễn khi bank tăng đủ nhiều —
+xem công thức/số đo đầy đủ trong comment của `compose.yaml` tại
+`db.command`. Chi phí: ~54.4MB shared memory cố định lúc Postgres khởi
+động (đo bằng `pg_shmem_allocations`), không tính theo số connection hay
+số bank.
+
+Lỗi này KHÔNG chỉ xảy ra lúc restore: ứng dụng thật tự dính (planner khoá
+`AccessShareLock` lên MỌI index của một bảng khi lập kế hoạch truy vấn,
+không chỉ index được chọn) — vài truy vấn đồng thời vào bảng nhiều index
+là đủ để cạn bảng khoá dùng chung của CẢ server, không cần restore nào
+đang chạy.
+
+**Kiểm tra dung lượng/mức dùng hiện tại** (không cần dừng gì):
+```bash
+ssh hieu@100.77.187.94 'cd ~/hindsight/server-setup && bin/hs exec -T db psql -U hindsight_user -d postgres -tAc "show max_locks_per_transaction" -tAc "show max_connections" -tAc "show max_prepared_transactions"'
+ssh hieu@100.77.187.94 'cd ~/hindsight/server-setup && bin/hs exec -T db psql -U hindsight_user -d postgres -tAc "select count(*) from pg_locks"'   # mức dùng tức thời
+```
+
 Áp dụng một lần (bắt buộc trước khi tin kết quả `--drill` hay restore thật
-trên server đang chạy — compose đổi `shm_size` không tự áp dụng cho
-container đã tồn tại, `restart` KHÔNG đủ, phải recreate):
+trên server đang chạy — compose đổi `shm_size`/`max_locks_per_transaction`
+không tự áp dụng cho container đã tồn tại, `restart` KHÔNG đủ, phải
+recreate):
 
 ⚠️ **`bin/hs up -d db` DỪNG rồi tạo lại container `db` — gây gián đoạn
 ngắn thật sự**, không chỉ là một lệnh vô hại: container `hindsight` (và
@@ -554,6 +592,8 @@ ssh hieu@100.77.187.94 'lslocks --output PID,COMMAND,PATH | grep -F .ops.lock ||
 ssh hieu@100.77.187.94 'cd ~/hindsight/server-setup && bin/hs up -d db'
 # xác nhận shm_size đã áp dụng:
 ssh hieu@100.77.187.94 'docker inspect --format "{{.HostConfig.ShmSize}}" hindsight-db-1'   # phải ra 268435456
+# xác nhận max_locks_per_transaction đã áp dụng:
+ssh hieu@100.77.187.94 'cd ~/hindsight/server-setup && bin/hs exec -T db psql -U hindsight_user -d postgres -tAc "show max_locks_per_transaction"'   # phải ra 1024
 ```
 
 Sau đó xác nhận cả `db` lẫn `hindsight` đều khoẻ lại trước khi coi là xong
@@ -576,9 +616,9 @@ bin/restore-db.sh r2:db/daily/20260901T010500Z.sql.gz   # key chính xác
 bin/restore-db.sh backups/20260901-120000-manual-db.sql.gz   # file local
 ```
 
-Thứ tự thực hiện (fail-closed — mọi bước fetch/verify/**import thử** chạy
-TRƯỚC khi đụng gì tới DB thật hay dừng app; destructive thật sự chỉ bắt
-đầu từ bước 8):
+Thứ tự thực hiện (fail-closed — mọi bước fetch/verify/**kiểm bảng
+khoá**/**import thử** chạy TRƯỚC khi đụng gì tới DB thật hay dừng app;
+destructive thật sự chỉ bắt đầu từ bước 9):
 
 1. Tải bản dump (hoặc copy file local) vào file tạm.
 2. Verify: không rỗng, `gunzip -t` qua được.
@@ -589,8 +629,19 @@ TRƯỚC khi đụng gì tới DB thật hay dừng app; destructive thật sự
    `gunzip -t`).
 4. **`bin/hs up -d db`** — đảm bảo riêng `db` đang chạy (KHÔNG động vào
    `hindsight`). Đây là restore "lạnh" thật sự: server mới, chưa chạy gì,
-   hoặc đang hồi phục sau sự cố mà không có gì đang chạy.
-5. **Import thử vào DB tạm `restoretest_<ts>_<pid>`** — đúng logic
+   hoặc đang hồi phục sau sự cố mà không có gì đang chạy. Áp dụng CẢ cho
+   `--drill` (trước đây chỉ restore thật mới có bước này).
+5. **Kiểm dung lượng bảng khoá (`check_lock_capacity`)** — đếm số
+   `CREATE TABLE`/`INDEX`/`SEQUENCE`/`ADD CONSTRAINT` trong dump, đọc
+   `max_locks_per_transaction`/`max_connections`/`max_prepared_transactions`
+   đang cấu hình trên `db`, rồi từ chối NGAY, trước khi import bất cứ gì,
+   nếu dump rõ ràng quá to so với CẤU HÌNH HIỆN TẠI (dùng nửa công thức
+   danh nghĩa, nửa còn lại dành cho app thật đang chạy song song — xem §6
+   phần "Lock-table capacity" và comment trong `check_lock_capacity`). Một
+   dump không tạo object nào mới (ví dụ cài mới hoàn toàn, chưa có schema)
+   bỏ qua bước này, không cần đọc cấu hình. Nếu bước này từ chối: xem §9
+   hàng "`check_lock_capacity`"/"`max_locks_per_transaction`".
+6. **Import thử vào DB tạm `restoretest_<ts>_<pid>`** — đúng logic
    `--drill` (xem §7): import toàn bộ dump, kiểm 4 bảng cốt lõi. SQL hợp lệ
    về cú pháp gzip nhưng sai (hoặc dump thiếu bảng cốt lõi) bị bắt NGAY ĐÂY,
    trước khi DB thật hay `hindsight` bị động tới. Cần đĩa trống ≈ bằng
@@ -601,31 +652,31 @@ TRƯỚC khi đụng gì tới DB thật hay dừng app; destructive thật sự
      -tAc "SELECT pg_size_pretty(pg_database_size('hindsight_db'));"
    df -h /var/lib/docker   # hoặc nơi Docker lưu volume trên server bạn
    ```
-6. Xoá DB tạm (`dropdb`). **Xoá fail cũng dừng script** (không chỉ cảnh
+7. Xoá DB tạm (`dropdb`). **Xoá fail cũng dừng script** (không chỉ cảnh
    báo) — DB thật và `hindsight` vẫn chưa bị đụng, nhưng dropdb fail là
    dấu hiệu bất thường ở container `db` đáng dừng lại kiểm tra, không nên
    âm thầm tiếp tục.
-7. Hỏi xác nhận (bỏ qua bằng `--yes`) — chỉ tới đây mới hỏi, sau khi đã
+8. Hỏi xác nhận (bỏ qua bằng `--yes`) — chỉ tới đây mới hỏi, sau khi đã
    biết chắc dump import được.
-8. `bin/hs stop hindsight`, xác nhận đã dừng thật (không chỉ tin lệnh
+9. `bin/hs stop hindsight`, xác nhận đã dừng thật (không chỉ tin lệnh
    stop) — làm TRƯỚC bước backup, không phải sau: backup trước rồi mới
    dừng để lại khoảng hở, ghi dữ liệu giữa hai mốc đó vừa không có trong
-   bản pre-restore vừa mất luôn khi `DROP DATABASE` ở bước 10.
-9. **Backup pre-restore local** — bắt buộc phải thành công, nếu không
-   script dừng tại đây (hindsight đã dừng nhưng DB thật chưa bị đụng gì).
-10. `DROP DATABASE ... WITH (FORCE); CREATE DATABASE ...`
-11. Restore (`psql -1 -f -` — một transaction, lỗi giữa đường thì rollback
+   bản pre-restore vừa mất luôn khi `DROP DATABASE` ở bước 11.
+10. **Backup pre-restore local** — bắt buộc phải thành công, nếu không
+    script dừng tại đây (hindsight đã dừng nhưng DB thật chưa bị đụng gì).
+11. `DROP DATABASE ... WITH (FORCE); CREATE DATABASE ...`
+12. Restore (`psql -1 -f -` — một transaction, lỗi giữa đường thì rollback
     toàn bộ, không để DB ở trạng thái nửa vời — dù ở điểm này gần như không
-    thể fail nữa, vì bước 5 đã chứng minh đúng bản dump này import sạch).
-12. `bin/hs up -d hindsight` + `bin/hs ready` — dùng `up -d`, không phải
+    thể fail nữa, vì bước 6 đã chứng minh đúng bản dump này import sạch).
+13. `bin/hs up -d hindsight` + `bin/hs ready` — dùng `up -d`, không phải
     `start`, vì `start` chỉ khởi động được container ĐÃ TỒN TẠI; sau `hs down`
     hoặc trên server chưa từng chạy, container đó chưa được tạo, `start` sẽ
     im lặng không làm gì và `hs ready` sẽ timeout vào chỗ không có gì đang
     chạy. Bỏ qua bước này bằng `--no-start`, dùng trong rollback của
     `upgrade.sh` — image cũ tự lên lại ở bước sau.
 
-Nếu bước 11 fail: hindsight **không** được start lại, script in sẵn lệnh
-restore lại từ bản pre-restore vừa tạo ở bước 9.
+Nếu bước 12 fail: hindsight **không** được start lại, script in sẵn lệnh
+restore lại từ bản pre-restore vừa tạo ở bước 10.
 ---
 
 ## 7. Diễn tập restore
@@ -952,6 +1003,8 @@ Unit `hindsight-backup@.service` và `hindsight-upgrade-check.service` gửi Tel
 | Tin Telegram báo "...but version.env commit failed" | upgrade + smoke pass, nhưng `git commit` trên server tự nó lỗi — CHƯA có commit nào | hindsight đang khoẻ, không cần rollback — kiểm `git config user.name`/`user.email` và hook `pre-commit`/`commit-msg`, rồi `add`+`commit`+`push` lại theo lệnh trong tin Telegram |
 | Tin Telegram báo "...but version.env push failed" | upgrade + smoke pass, commit đã có sẵn ở local — chỉ PUSH lên `origin/main` lỗi | hindsight đang khoẻ, không cần rollback, **ĐỪNG commit lại** — chỉ `git pull --rebase origin main` rồi `git push origin main` theo lệnh trong tin Telegram |
 | Muốn xem compose đã resolve image/port/volume đúng chưa | `hs config` (không flag) in MỌI secret đã resolve ra stdout | chỉ dùng `hs config --services` hoặc `hs config --quiet` (validate, không in secret); hai flag này cố ý là lựa chọn DUY NHẤT được cho phép |
+| `restore-db.sh` báo `ERROR: this dump creates ~N tables/indexes/sequences/constraints ... max_locks_per_transaction` (chặn TRƯỚC import thử) | dump có quá nhiều object cần tạo trong MỘT transaction (`psql -1` — xem §6) so với `max_locks_per_transaction` đang cấu hình trên `db` | xem §6 "Lock-table capacity"; nếu đây là restore hợp lệ (không phải dump hỏng), tăng `max_locks_per_transaction` trong `compose.yaml` rồi recreate `db` như §6 chỉ, đo lại dung lượng bảng khoá bằng lệnh `show` trong §6 trước khi restore lại |
+| App thật (không liên quan restore) tự lỗi Postgres `out of shared memory` / HINT `max_locks_per_transaction` | nhiều session cùng truy vấn một bảng có rất nhiều index (planner khoá `AccessShareLock` lên MỌI index của bảng, không chỉ index được chọn) — số bank/index càng tăng, càng dễ xảy ra ngay cả khi không có restore nào chạy | xem §6 "Lock-table capacity" để tăng `max_locks_per_transaction`; đây là tăng dư địa (headroom), không phải fix vĩnh viễn — số index tăng theo số bank nên có thể tái diễn |
 
 **Đọc log đúng chỗ:**
 ```bash
