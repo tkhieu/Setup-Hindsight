@@ -94,43 +94,96 @@ assert_valid_pg_dump() {  # assert_valid_pg_dump <gzip-file>
 # dump before upload, bin/restore-db.sh's fetched/local copy before trial
 # import) -- NEVER bare `mktemp`/`/tmp`: on this fleet /tmp is a RAM-backed
 # tmpfs with a per-user quota well under one compressed dump. Resolution
-# order: an explicitly set TMPDIR wins (an operator's shell, or a systemd
-# drop-in's Environment=TMPDIR=..., keeps working unchanged and is never
-# second-guessed); otherwise HINDSIGHT_BACKUP_TMPDIR; otherwise
-# CONFIG_DIR/backups/tmp, which lives on the same disk-backed filesystem as
-# CONFIG_DIR/backups itself (28GB free, confirmed on the server), not /tmp.
+# order: an explicitly set TMPDIR wins; otherwise HINDSIGHT_BACKUP_TMPDIR;
+# otherwise CONFIG_DIR/backups/tmp, which lives on the same disk-backed
+# filesystem as CONFIG_DIR/backups itself (28GB free, confirmed on the
+# server), not /tmp. Only that built-in default is ever auto-created: an
+# EXPLICITLY set TMPDIR or HINDSIGHT_BACKUP_TMPDIR must already exist and
+# be writable, or this fails loudly -- silently `mkdir -p`-ing whatever an
+# operator or a systemd drop-in pointed TMPDIR at (a typo, a path on the
+# wrong filesystem) is exactly the kind of silent fallback this change
+# exists to remove.
 DUMP_TMP_PREFIX="hindsight-dump"
 
 dump_tmp_dir() {  # dump_tmp_dir <config-dir>
-  local config_dir="$1" dir
+  local config_dir="$1" dir explicit=0
   if [ -n "${TMPDIR:-}" ]; then
     dir="$TMPDIR"
+    explicit=1
+  elif [ -n "${HINDSIGHT_BACKUP_TMPDIR:-}" ]; then
+    dir="$HINDSIGHT_BACKUP_TMPDIR"
+    explicit=1
   else
-    dir="${HINDSIGHT_BACKUP_TMPDIR:-$config_dir/backups/tmp}"
+    dir="$config_dir/backups/tmp"
   fi
-  mkdir -p "$dir" 2>/dev/null
-  if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
-    echo "ERROR: dump temp directory '$dir' is missing or not writable — set TMPDIR or HINDSIGHT_BACKUP_TMPDIR to a writable, disk-backed directory." >&2
-    return 1
+  if [ "$explicit" = 1 ]; then
+    if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
+      echo "ERROR: dump temp directory '$dir' (from TMPDIR/HINDSIGHT_BACKUP_TMPDIR) does not exist or is not writable — create it first; an explicitly chosen directory is never created automatically." >&2
+      return 1
+    fi
+  else
+    mkdir -p "$dir" 2>/dev/null
+    if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
+      echo "ERROR: dump temp directory '$dir' is missing or not writable." >&2
+      return 1
+    fi
   fi
   printf '%s\n' "$dir"
 }
 
-# Removes leftover dump temp files a PREVIOUS run could not clean up after
-# itself (the only way that happens is SIGKILL, which can't be trapped —
-# every signal these scripts DO trap removes its own file before exiting).
-# Callers run this right after acquire_ops_lock, so no other
-# backup/restore run can be using the directory concurrently at the same
-# time. Deliberately the narrowest possible blast radius: only inside the
-# given dump-tmp directory (never backups/ itself, which holds real
-# completed backups and is never touched here), only our own filename
-# prefix, only plain files, only ones this user owns — never another
-# process's file, and never anything that isn't unambiguously one of ours.
-sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir>
-  local dir="$1" f
+# A short, stable identifier for THIS checkout, derived from CONFIG_DIR.
+# The ops lock (bin/lib/lock.sh) is per checkout (CONFIG_DIR/.ops.lock),
+# but the dump-tmp DIRECTORY can be shared across checkouts (an operator
+# can point two checkouts' TMPDIR/HINDSIGHT_BACKUP_TMPDIR at the same
+# place, e.g. /var/tmp) -- so "this checkout's lock is free" does NOT by
+# itself mean "any hindsight-dump.* file in this directory is safe to
+# delete": it could be a SECOND checkout's still-active dump. Folding this
+# id into the filename itself (both when creating it and when sweeping)
+# means the sweep can only ever match names this exact checkout produced.
+dump_tmp_checkout_id() {  # dump_tmp_checkout_id <config-dir>
+  printf '%s' "$1" | cksum | cut -d' ' -f1
+}
+
+# The exact name prefix used BOTH to create a dump file's name (mktemp's
+# template) and to limit sweep_stale_dump_tmp below to files this exact
+# checkout created -- never just "this user" or "looks like ours".
+dump_tmp_name_prefix() {  # dump_tmp_name_prefix <config-dir>
+  printf '%s.%s' "$DUMP_TMP_PREFIX" "$(dump_tmp_checkout_id "$1")"
+}
+
+# Removes leftover dump temp files a PREVIOUS run of THIS checkout could
+# not clean up after itself (the only way that happens is SIGKILL, which
+# can't be trapped -- every signal these scripts DO trap removes its own
+# file before exiting). Callers run this right after acquire_ops_lock, so
+# no other run of the SAME checkout can be using the directory
+# concurrently -- but a directory shared with another checkout, or a
+# second checkout's lock, is a different lock entirely, hence the
+# checkout-specific <name-prefix> (see dump_tmp_name_prefix above), not
+# just this process's own lock.
+#
+# Deliberately the narrowest possible blast radius, and deliberately never
+# lets a skip or a single failure abort the caller: only inside the given
+# directory (never backups/ itself); only names matching this checkout's
+# exact prefix; a symlink, directory, or anything else that is not a
+# plain regular file is silently skipped, not followed or removed; only
+# files this user owns are candidates at all; and a failed `rm` on one of
+# OUR OWN files prints a warning and moves on instead of aborting the
+# whole backup/restore run under `set -e`. This function always returns 0.
+sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
+  local dir="$1" prefix="$2" f
   [ -d "$dir" ] || return 0
-  for f in "$dir/$DUMP_TMP_PREFIX".*; do
-    [ -e "$f" ] || continue
-    [ -f "$f" ] && [ -O "$f" ] && rm -f -- "$f"
+  for f in "$dir/$prefix".*; do
+    # An empty glob match leaves $f as the literal, unexpanded pattern.
+    # `-L` alongside `-e` so a dangling symlink (which fails `-e`) is still
+    # recognized as a real directory entry, not silently skipped as "no
+    # match", right before the next check skips it anyway for being a
+    # symlink.
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    if [ -L "$f" ] || [ ! -f "$f" ]; then
+      continue
+    fi
+    [ -O "$f" ] || continue
+    rm -f -- "$f" || echo "WARNING: could not remove stale dump temp file '$f'" >&2
   done
+  return 0
 }

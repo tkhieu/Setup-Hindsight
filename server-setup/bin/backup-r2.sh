@@ -50,22 +50,35 @@ log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 # Newest object directly under a prefix (ISO stamp filenames sort correctly).
 newest() { "$RCLONE" lsf "$DEST/$1" --files-only --include '*.sql.gz' 2>/dev/null | sort | tail -1; }
 
-# Overridable: tolerates exactly one missed 6h run (~12h gap between the
-# two snapshots either side of it) but not a day-long outage. Deliberately
-# a single flat default rather than per-tier: daily/weekly/monthly all
-# promote from the SAME newest db/6h snapshot, so they'd all go stale (or
-# not) together anyway.
-STALE_LIMIT_HOURS="${HINDSIGHT_BACKUP_STALE_HOURS:-18}"
-[[ "$STALE_LIMIT_HOURS" =~ ^[0-9]+$ ]] && [ "$STALE_LIMIT_HOURS" -gt 0 ] \
-  || { echo "invalid HINDSIGHT_BACKUP_STALE_HOURS: '$STALE_LIMIT_HOURS' (must be a positive integer, in hours)" >&2; exit 1; }
+# A snapshot timestamp this far in the future (clock skew between this
+# host and whatever wrote the snapshot) is tolerated as "fresh"; any
+# further in the future than this is refused outright rather than silently
+# treated as fresh (a negative age would otherwise always pass the "is it
+# stale" check below, no matter how far in the future).
+CLOCK_SKEW_ALLOWANCE_SECONDS=300
 
 promote() {  # promote <dest-prefix>
-  local dst="$1" src stamp iso snap_epoch now_epoch age_hours
+  local dst="$1" src stamp iso snap_epoch now_epoch age_seconds \
+    stale_limit_hours stale_limit_seconds age_h age_m
   src="$(newest db/6h)"
   [ -n "$src" ] || { echo "no 6h snapshot to promote yet" >&2; exit 1; }
   log "promote db/6h/$src -> db/$dst/$src  (server-side)"
   "$RCLONE" copyto "$DEST/db/6h/$src" "$DEST/db/$dst/$src"
   log "done"
+
+  # Read/validated HERE, not at the top level of the script, so an invalid
+  # HINDSIGHT_BACKUP_STALE_HOURS can never affect `6h` mode, which never
+  # calls promote() and never uses this var at all. `-` (not `:-`) so an
+  # explicitly empty HINDSIGHT_BACKUP_STALE_HOURS="" is rejected as
+  # invalid rather than silently falling back to the default — only an
+  # UNSET var gets the default. 10#$stale_limit_hours forces base-10
+  # arithmetic: a leading zero like "08" would otherwise make bash try to
+  # parse it as (invalid) octal and error out, or silently misread "012"
+  # as 10 instead of 12.
+  stale_limit_hours="${HINDSIGHT_BACKUP_STALE_HOURS-18}"
+  [[ "$stale_limit_hours" =~ ^[0-9]+$ ]] && [ "$((10#$stale_limit_hours))" -gt 0 ] \
+    || { echo "invalid HINDSIGHT_BACKUP_STALE_HOURS: '$stale_limit_hours' (must be a positive integer, in hours)" >&2; exit 1; }
+  stale_limit_seconds=$(( 10#$stale_limit_hours * 3600 ))
 
   # Copy happens UNCONDITIONALLY above, even for a stale snapshot — so the
   # last good 6h snapshot is never lost to the 6h tier's own 7-day R2
@@ -85,9 +98,19 @@ promote() {  # promote <dest-prefix>
     exit 1
   fi
   now_epoch="$(date -u +%s)"
-  age_hours=$(( (now_epoch - snap_epoch) / 3600 ))
-  if [ "$age_hours" -gt "$STALE_LIMIT_HOURS" ]; then
-    echo "ERROR: promoted db/6h/$src to db/$dst/, but it is ${age_hours}h old (limit: ${STALE_LIMIT_HOURS}h, set via HINDSIGHT_BACKUP_STALE_HOURS) — the 6h tier looks broken, investigate why 6h backups stopped." >&2
+  # Compared in SECONDS throughout, never hours: dividing age by 3600
+  # before comparing would truncate (an 18h30m-old snapshot would read as
+  # "18h", passing an 18h limit it should fail).
+  age_seconds=$(( now_epoch - snap_epoch ))
+  if [ "$age_seconds" -lt "$(( -CLOCK_SKEW_ALLOWANCE_SECONDS ))" ]; then
+    echo "ERROR: snapshot $src has a timestamp $(( -age_seconds ))s in the future (beyond the ${CLOCK_SKEW_ALLOWANCE_SECONDS}s clock-skew allowance) — refusing to treat it as fresh; check clock sync on this host and whatever wrote $src." >&2
+    exit 1
+  fi
+  [ "$age_seconds" -ge 0 ] || age_seconds=0
+  if [ "$age_seconds" -gt "$stale_limit_seconds" ]; then
+    age_h=$(( age_seconds / 3600 ))
+    age_m=$(( (age_seconds % 3600) / 60 ))
+    echo "ERROR: promoted db/6h/$src to db/$dst/, but it is ${age_h}h${age_m}m old (limit: ${stale_limit_hours}h, set via HINDSIGHT_BACKUP_STALE_HOURS) — the 6h tier looks broken, investigate why 6h backups stopped." >&2
     exit 1
   fi
 }
@@ -101,21 +124,26 @@ case "$MODE" in
     # upload — not after, via a staging/ prefix and a round-trip read-back
     # of its size. On any failure, nothing is uploaded at all: no object of
     # any kind, in any prefix, not even transiently.
-    DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
-    sweep_stale_dump_tmp "$DUMP_DIR"
-    tmp="$(mktemp "$DUMP_DIR/$DUMP_TMP_PREFIX.XXXXXX.sql.gz")"
-    chmod 600 "$tmp"
-
-    # EXIT handles normal success/failure exits. TERM/INT/HUP are trapped
-    # explicitly (not left to bash's untrapped-signal default) so cleanup
-    # is guaranteed regardless of shell/version quirks, and — critically —
-    # so execution never resumes past the interruption point: each signal
-    # handler removes $tmp and exits immediately itself, instead of merely
-    # running a cleanup command and falling back into the script body
-    # (which could then try to upload a $tmp that cleanup just deleted).
-    # SIGKILL can't be trapped at all; sweep_stale_dump_tmp above is what
-    # catches that case, on the NEXT run.
-    on_dump_exit() { rm -f "$tmp"; }
+    # Traps installed FIRST, before anything that touches the filesystem —
+    # $tmp initialised to "" so on_dump_exit is safe under `set -u` even if
+    # a signal lands before mktemp ever runs. EXIT handles normal
+    # success/failure exits. TERM/INT/HUP are trapped explicitly (not left
+    # to bash's untrapped-signal default) so cleanup is guaranteed
+    # regardless of shell/version quirks, and — critically — so execution
+    # never resumes past the interruption point: each signal handler
+    # removes $tmp and exits immediately itself, instead of merely running
+    # a cleanup command and falling back into the script body (which could
+    # then try to upload a $tmp that cleanup just deleted). SIGKILL can't
+    # be trapped at all, nor can a signal land in the instant between
+    # mktemp creating the file and `tmp=` capturing its name — that last
+    # sliver is what sweep_stale_dump_tmp below is for, on the NEXT run.
+    tmp=""
+    # `[ -z ] ||` (not `[ -n ] &&`): when $tmp is still empty this must
+    # still return 0 -- called as a bare statement under `set -e` (both as
+    # the EXIT trap and directly from on_dump_signal below), a `&&` form
+    # would itself abort via set -e the moment $tmp is empty, well before
+    # the signal handler gets to print its own message or exit code.
+    on_dump_exit() { [ -z "$tmp" ] || rm -f "$tmp" || true; }
     trap on_dump_exit EXIT
     on_dump_signal() {  # on_dump_signal <TERM|INT|HUP>
       local sig="$1" code
@@ -132,6 +160,12 @@ case "$MODE" in
     trap 'on_dump_signal TERM' TERM
     trap 'on_dump_signal INT' INT
     trap 'on_dump_signal HUP' HUP
+
+    DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
+    DUMP_TMP_NAME_PREFIX="$(dump_tmp_name_prefix "$CONFIG_DIR")"
+    sweep_stale_dump_tmp "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX"
+    tmp="$(mktemp "$DUMP_DIR/$DUMP_TMP_NAME_PREFIX.XXXXXX.sql.gz")"
+    chmod 600 "$tmp"
 
     final="db/6h/$STAMP.sql.gz"
     log "dump -> $tmp (local)"

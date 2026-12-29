@@ -115,21 +115,39 @@ case "$dump_path3" in
 esac
 
 # ============================================================================
-# 4. A missing/unwritable chosen directory must fail loudly, not silently
-#    fall back to /tmp.
+# 4a. An explicitly set TMPDIR that does NOT exist must fail loudly and
+#     must NOT be auto-created (only the built-in default, backups/tmp, is
+#     ever `mkdir -p`'d) -- a typo'd or wrong-filesystem override must be
+#     caught, not silently conjured into existence.
 # ============================================================================
-UNWRITABLE_DIR="$TMP/readonly-parent/nope"
-mkdir -p "$TMP/readonly-parent"
-chmod 500 "$TMP/readonly-parent"
+MISSING_EXPLICIT_DIR="$TMP/this-does-not-exist-yet/nested"
+set +e
+env -u HINDSIGHT_BACKUP_TMPDIR TMPDIR="$MISSING_EXPLICIT_DIR" RCLONE_BIN="$RCLONE_BIN" \
+  ./bin/backup-r2.sh 6h </dev/null >"$TMP/out4a.log" 2>"$TMP/err4a.log"
+rc4a=$?
+set -e
+[ "$rc4a" -ne 0 ] || { echo "FAIL: a missing explicit TMPDIR should make backup-r2.sh fail"; exit 1; }
+grep -qi "not writable\|does not exist" "$TMP/err4a.log" \
+  || { echo "FAIL: expected a clear missing/not-writable error, got:"; cat "$TMP/err4a.log"; exit 1; }
+[ ! -e "$MISSING_EXPLICIT_DIR" ] \
+  || { echo "FAIL: an explicitly set TMPDIR was auto-created -- it must never be (only the built-in default is)"; exit 1; }
+
+# ============================================================================
+# 4b. An explicitly set TMPDIR that exists but is not writable must also
+#     fail loudly.
+# ============================================================================
+UNWRITABLE_DIR="$TMP/unwritable-tmpdir"
+mkdir -p "$UNWRITABLE_DIR"
+chmod 500 "$UNWRITABLE_DIR"
 set +e
 env -u HINDSIGHT_BACKUP_TMPDIR TMPDIR="$UNWRITABLE_DIR" RCLONE_BIN="$RCLONE_BIN" \
-  ./bin/backup-r2.sh 6h </dev/null >"$TMP/out4.log" 2>"$TMP/err4.log"
-rc4=$?
+  ./bin/backup-r2.sh 6h </dev/null >"$TMP/out4b.log" 2>"$TMP/err4b.log"
+rc4b=$?
 set -e
-chmod 700 "$TMP/readonly-parent"
-[ "$rc4" -ne 0 ] || { echo "FAIL: an unwritable TMPDIR should make backup-r2.sh fail"; exit 1; }
-grep -qi "missing or not writable" "$TMP/err4.log" \
-  || { echo "FAIL: expected a clear 'missing or not writable' error, got:"; cat "$TMP/err4.log"; exit 1; }
+chmod 700 "$UNWRITABLE_DIR"
+[ "$rc4b" -ne 0 ] || { echo "FAIL: an unwritable TMPDIR should make backup-r2.sh fail"; exit 1; }
+grep -qi "not writable" "$TMP/err4b.log" \
+  || { echo "FAIL: expected a clear 'not writable' error, got:"; cat "$TMP/err4b.log"; exit 1; }
 
 # ============================================================================
 # 5. Dump files are private (mode 0600) -- captured mid-run via a slow fake

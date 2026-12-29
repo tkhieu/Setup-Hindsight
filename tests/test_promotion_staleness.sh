@@ -85,7 +85,7 @@ grep -q "copyto .*db/6h/.*db/weekly/" "$RCLONE_LOG" \
   || { echo "FAIL: stale snapshot was not still copied before failing:"; cat "$RCLONE_LOG"; exit 1; }
 printf '%s' "$out" | grep -q "$LSF_STAMP" \
   || { echo "FAIL: error message does not name the stale snapshot:"; echo "$out"; exit 1; }
-printf '%s' "$out" | grep -qE '[0-9]+h old' \
+printf '%s' "$out" | grep -qE '[0-9]+h[0-9]+m old' \
   || { echo "FAIL: error message does not state the snapshot's age:"; echo "$out"; exit 1; }
 printf '%s' "$out" | grep -q "limit: 18h" \
   || { echo "FAIL: error message does not state the configured limit:"; echo "$out"; exit 1; }
@@ -137,5 +137,117 @@ set -e
 [ "$rc" -ne 0 ] || { echo "FAIL: an invalid HINDSIGHT_BACKUP_STALE_HOURS must fail, got exit 0:"; echo "$out"; exit 1; }
 printf '%s' "$out" | grep -qi "invalid HINDSIGHT_BACKUP_STALE_HOURS" \
   || { echo "FAIL: expected a clear invalid-limit message, got:"; echo "$out"; exit 1; }
+
+# ============================================================================
+# 7. Exact age boundary under the default 18h limit: compared in SECONDS,
+#    not truncated hours -- 17h59m must pass, 18h01m must fail (an integer
+#    division of age/3600 would wrongly read both as "17h"/"18h" and let
+#    an 18h30m-old snapshot slip through as if it were exactly 18h).
+# ============================================================================
+: > "$RCLONE_LOG"
+LSF_STAMP="$(date -u -d '-17 hours -59 minutes' +%Y%m%dT%H%M%SZ)"
+if ! out="$(./bin/backup-r2.sh daily </dev/null 2>&1)"; then
+  echo "FAIL: a 17h59m-old snapshot must NOT be treated as stale under an 18h limit, got:"; echo "$out"; exit 1
+fi
+
+: > "$RCLONE_LOG"
+LSF_STAMP="$(date -u -d '-18 hours -1 minutes' +%Y%m%dT%H%M%SZ)"
+set +e
+out="$(./bin/backup-r2.sh daily </dev/null 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL: an 18h01m-old snapshot must be treated as stale under an 18h limit, got exit 0:"; echo "$out"; exit 1; }
+
+# ============================================================================
+# 8. HINDSIGHT_BACKUP_STALE_HOURS explicitly set to an empty string must
+#    fail as invalid, not silently fall back to the default 18h (only an
+#    UNSET var gets the default).
+# ============================================================================
+LSF_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+set +e
+out="$(HINDSIGHT_BACKUP_STALE_HOURS='' ./bin/backup-r2.sh daily </dev/null 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL: HINDSIGHT_BACKUP_STALE_HOURS='' must be rejected as invalid, got exit 0:"; echo "$out"; exit 1; }
+printf '%s' "$out" | grep -qi "invalid HINDSIGHT_BACKUP_STALE_HOURS" \
+  || { echo "FAIL: expected a clear invalid-limit message for an empty override, got:"; echo "$out"; exit 1; }
+
+# ============================================================================
+# 9. A leading-zero HINDSIGHT_BACKUP_STALE_HOURS (e.g. "08") must not break
+#    arithmetic (bash would otherwise try to parse it as invalid octal and
+#    error, or silently misread "012" as 10) -- an 8h-old snapshot must
+#    pass under limit "08", and a 9h-old one must fail under it.
+# ============================================================================
+LSF_STAMP="$(date -u -d '-7 hours -30 minutes' +%Y%m%dT%H%M%SZ)"
+if ! out="$(HINDSIGHT_BACKUP_STALE_HOURS=08 ./bin/backup-r2.sh daily </dev/null 2>&1)"; then
+  echo "FAIL: a 7h30m-old snapshot must pass under HINDSIGHT_BACKUP_STALE_HOURS=08 (=8h), got:"; echo "$out"; exit 1
+fi
+LSF_STAMP="$(date -u -d '9 hours ago' +%Y%m%dT%H%M%SZ)"
+set +e
+out="$(HINDSIGHT_BACKUP_STALE_HOURS=08 ./bin/backup-r2.sh daily </dev/null 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL: a 9h-old snapshot must fail under HINDSIGHT_BACKUP_STALE_HOURS=08 (=8h), got exit 0:"; echo "$out"; exit 1; }
+printf '%s' "$out" | grep -q "limit: 08h" \
+  || { echo "FAIL: leading-zero limit not reflected correctly in the error message:"; echo "$out"; exit 1; }
+
+# ============================================================================
+# 10. A snapshot stamped slightly in the future (within the clock-skew
+#     allowance) is still treated as fresh; one far in the future must be
+#     refused outright, not silently treated as fresh (a naive age
+#     computation would make a future stamp's age negative, always
+#     passing the "too old" check no matter how far in the future it is).
+# ============================================================================
+: > "$RCLONE_LOG"
+LSF_STAMP="$(date -u -d '60 seconds' +%Y%m%dT%H%M%SZ)"
+if ! out="$(./bin/backup-r2.sh daily </dev/null 2>&1)"; then
+  echo "FAIL: a 60s-in-the-future snapshot (within clock-skew allowance) must be treated as fresh, got:"; echo "$out"; exit 1
+fi
+
+: > "$RCLONE_LOG"
+LSF_STAMP="$(date -u -d '2 hours' +%Y%m%dT%H%M%SZ)"
+set +e
+out="$(./bin/backup-r2.sh daily </dev/null 2>&1)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL: a snapshot 2 hours in the future must be refused, not silently treated as fresh, got exit 0:"; echo "$out"; exit 1; }
+printf '%s' "$out" | grep -qi "future" \
+  || { echo "FAIL: expected a clear 'in the future' message, got:"; echo "$out"; exit 1; }
+
+# ============================================================================
+# 11. An invalid/empty HINDSIGHT_BACKUP_STALE_HOURS must never break `6h`
+#     mode, which does not use it at all.
+# ============================================================================
+cat > "$TMP/bin/hs" <<'EOF'
+#!/bin/sh
+case "$1" in
+  exec)
+    cat <<'SQL'
+--
+-- PostgreSQL database dump
+--
+
+\restrict FAKEKEY00000000000000000000000000000000000000000000000000000
+
+SET statement_timeout = 0;
+SET client_encoding = 'UTF8';
+
+--
+-- PostgreSQL database dump complete
+--
+
+\unrestrict FAKEKEY00000000000000000000000000000000000000000000000000000
+SQL
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$TMP/bin/hs"
+if ! out="$(HINDSIGHT_BACKUP_STALE_HOURS=notanumber ./bin/backup-r2.sh 6h </dev/null 2>&1)"; then
+  echo "FAIL: an invalid HINDSIGHT_BACKUP_STALE_HOURS must not affect 6h mode, which never reads it, got:"; echo "$out"; exit 1
+fi
+if ! out="$(HINDSIGHT_BACKUP_STALE_HOURS='' ./bin/backup-r2.sh 6h </dev/null 2>&1)"; then
+  echo "FAIL: an empty HINDSIGHT_BACKUP_STALE_HOURS must not affect 6h mode either, got:"; echo "$out"; exit 1
+fi
 
 echo ok

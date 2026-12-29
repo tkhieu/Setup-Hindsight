@@ -110,10 +110,12 @@ case "$SOURCE" in
 esac
 
 # ---- 1. fetch to a temp file (always cleaned up) --------------------------
-DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
-sweep_stale_dump_tmp "$DUMP_DIR"
-TMP="$(mktemp "$DUMP_DIR/$DUMP_TMP_PREFIX.XXXXXX.sql.gz")"
-chmod 600 "$TMP"
+# Traps installed FIRST, before anything that touches the filesystem (the
+# dump-tmp dir resolution, the stale sweep, mktemp itself) -- every
+# variable do_cleanup_restore touches is initialised below so cleanup is
+# safe under `set -u` however early a signal lands, including before TMP
+# is ever assigned a real path.
+TMP=""
 TRIAL_DB=""
 TRIAL_CREATED=0
 DRILL_CID=""
@@ -129,7 +131,7 @@ do_cleanup_restore() {  # do_cleanup_restore <incoming-status> -- returns the (p
       status=1
     fi
   fi
-  if ! rm -f "$TMP"; then
+  if [ -n "$TMP" ] && ! rm -f "$TMP"; then
     echo "ERROR: removing temporary dump $TMP failed" >&2
     status=1
   fi
@@ -152,10 +154,11 @@ trap cleanup_restore EXIT
 # quirks, and — critically — so execution never resumes past the
 # interruption point: this covers the `timeout`-wrapped path from
 # bin/upgrade.sh's auto-rollback and systemd's TimeoutStartSec exactly as
-# it covers a plain signal. SIGKILL can't be trapped at all;
-# sweep_stale_dump_tmp above is what catches ITS leftover TMP file, on the
-# NEXT run — TRIAL_DB/DRILL_CID from a SIGKILL'd run are a pre-existing gap
-# this change does not newly introduce or attempt to close.
+# it covers a plain signal. SIGKILL can't be trapped at all, nor can a
+# signal land in the instant between mktemp creating TMP's file and the
+# shell capturing its name below -- sweep_stale_dump_tmp (right after
+# DUMP_DIR is resolved) is what catches that sliver, and SIGKILL's
+# TRIAL_DB/DRILL_CID, on the NEXT run.
 on_restore_signal() {  # on_restore_signal <TERM|INT|HUP>
   local sig="$1" code
   trap - EXIT INT TERM HUP
@@ -171,6 +174,12 @@ on_restore_signal() {  # on_restore_signal <TERM|INT|HUP>
 trap 'on_restore_signal TERM' TERM
 trap 'on_restore_signal INT' INT
 trap 'on_restore_signal HUP' HUP
+
+DUMP_DIR="$(dump_tmp_dir "$CONFIG_DIR")" || exit 1
+DUMP_TMP_NAME_PREFIX="$(dump_tmp_name_prefix "$CONFIG_DIR")"
+sweep_stale_dump_tmp "$DUMP_DIR" "$DUMP_TMP_NAME_PREFIX"
+TMP="$(mktemp "$DUMP_DIR/$DUMP_TMP_NAME_PREFIX.XXXXXX.sql.gz")"
+chmod 600 "$TMP"
 
 if [ -n "$R2_KEY" ]; then
   say "Fetching r2:$R2_BUCKET/$R2_KEY"
