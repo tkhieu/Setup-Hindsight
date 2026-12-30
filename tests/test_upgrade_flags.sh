@@ -5,14 +5,20 @@
 #   --smoke          runs bin/smoke.sh after /health is ready.
 #   --auto-rollback  on a failure AFTER version.env was bumped, runs the
 #                    exact rollback commands (stop, revert version.env,
-#                    bin/restore-db.sh --yes --no-start <pre-upgrade dump>,
-#                    up, ready) instead of only printing them, and still
+#                    bin/restore-db.sh --yes --no-start
+#                    --lock-capacity-warn-only <pre-upgrade dump>, up,
+#                    ready) instead of only printing them, and still
 #                    exits non-zero.
 # Interactive behaviour (no flags) is covered implicitly: every fake below
 # only ever sees the flags this test passes, so a regression that started
 # calling `ask`/reading stdin unconditionally would hang on `</dev/null`
 # (read -r -p returns immediately with an empty answer -> "aborted", which
 # the assertions below would catch as a wrong exit/output).
+#
+# Every fake `hs` below also answers upgrade.sh's own lock-table-capacity
+# preflight query (anything containing "pg_namespace") with "0" -- these
+# scenarios are testing upgrade.sh's control flow, not lock-capacity
+# behaviour, so a live object count of 0 keeps that preflight a no-op.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -43,6 +49,7 @@ setup_common() {  # setup_common <dir>
   cp "$SS/bin/lib/env.sh" "$dir/bin/lib/env.sh"
   cp "$SS/bin/lib/dump.sh" "$dir/bin/lib/dump.sh"
   cp "$SS/bin/lib/lock.sh" "$dir/bin/lib/lock.sh"
+  cp "$SS/bin/lib/lock_capacity.sh" "$dir/bin/lib/lock_capacity.sh"
   chmod +x "$dir/bin/upgrade.sh" "$dir/bin/backup.sh"
 
   cat > "$dir/version.env" <<'EOF'
@@ -81,6 +88,7 @@ chmod +x "$TA/bin/smoke.sh"
 cat > "$TA/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_A"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 0 ;;
   stop) exit 0 ;;
@@ -117,7 +125,9 @@ echo "ok - upgrade.sh --yes --auto-rollback --smoke succeeds without reading std
 # fake hs fails the FIRST `up -d` — i.e. the new version never comes up —
 # then succeeds on the second `up`/`ready`, which is the rollback's own
 # up+ready on the OLD version). Must call bin/restore-db.sh with exactly
-# `--yes --no-start <the pre-upgrade dump just created>`, revert
+# `--yes --no-start --lock-capacity-warn-only <the pre-upgrade dump just
+# created>` (the warn-only flag so this restore's own lock-capacity
+# estimate never by itself blocks an automatic rollback), revert
 # version.env back to the old version, and exit non-zero regardless of the
 # rollback's own outcome.
 # ============================================================================
@@ -140,6 +150,7 @@ chmod +x "$TB/bin/restore-db.sh"
 cat > "$TB/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_B"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 0 ;;
   stop) exit 0 ;;
@@ -187,8 +198,8 @@ printf '%s\n' "$outB" | grep -q "AUTO-ROLLBACK OK" || { echo "$outB"; echo "FAIL
 PRE_DUMP_B="$(find "$TB/backups" -maxdepth 1 -name '*-db.sql.gz' | head -1)"
 [ -n "$PRE_DUMP_B" ] || { echo "FAIL: no pre-upgrade dump was created under $TB/backups"; exit 1; }
 
-grep -qF -- "--yes --no-start $PRE_DUMP_B" "$RESTORE_LOG_B" \
-  || { echo "FAIL: expected restore-db.sh called with '--yes --no-start $PRE_DUMP_B', got:"; cat "$RESTORE_LOG_B"; exit 1; }
+grep -qF -- "--yes --no-start --lock-capacity-warn-only $PRE_DUMP_B" "$RESTORE_LOG_B" \
+  || { echo "FAIL: expected restore-db.sh called with '--yes --no-start --lock-capacity-warn-only $PRE_DUMP_B', got:"; cat "$RESTORE_LOG_B"; exit 1; }
 grep -q '^HINDSIGHT_VERSION=1.1.0$' "$TB/version.env" \
   || { echo "FAIL: version.env was not reverted to the old version 1.1.0:"; cat "$TB/version.env"; exit 1; }
 
@@ -216,6 +227,7 @@ chmod +x "$TC/bin/restore-db.sh"
 cat > "$TC/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_C"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 0 ;;
   stop) exit 0 ;;
@@ -276,6 +288,7 @@ HS_LOG_D="$TD/hs.log"
 cat > "$TD/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_D"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 0 ;;
   stop) exit 0 ;;
@@ -325,6 +338,7 @@ HS_LOG_E1="$TE1/hs.log"
 cat > "$TE1/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_E1"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 1 ;;  # cold pull / network failure
   *) exit 0 ;;
@@ -366,6 +380,7 @@ HS_LOG_E2="$TE2/hs.log"
 cat > "$TE2/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_E2"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 1 ;;  # cold pull / network failure
   ps)
@@ -412,6 +427,7 @@ HS_LOG_F="$TF/hs.log"
 cat > "$TF/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_F"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 0 ;;
   stop) exit 0 ;;
@@ -474,6 +490,7 @@ chmod +x "$TG/bin/restore-db.sh"
 cat > "$TG/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_G"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 0 ;;
   stop) exit 0 ;;
@@ -536,6 +553,7 @@ HS_LOG_H="$TH/hs.log"
 cat > "$TH/bin/hs" <<EOF
 #!/bin/sh
 echo "\$*" >> "$HS_LOG_H"
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 0 ;;
   stop) sleep 30 ;;  # hangs well past HINDSIGHT_HS_TIMEOUT below
@@ -584,6 +602,7 @@ setup_common "$TI"
 printf 'HINDSIGHT_IMAGE_SUFFIX=-slim\n' >> "$TI/version.env"
 cat > "$TI/bin/hs" <<EOF
 #!/bin/sh
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 1 ;;
   ps) echo "ghcr.io/vectorize-io/hindsight:\$(cat "$TI/running_tag")"; exit 0 ;;
@@ -614,6 +633,7 @@ TJ="$(mktemp -d)"
 setup_common "$TJ"
 cat > "$TJ/bin/hs" <<EOF
 #!/bin/sh
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   pull) exit 1 ;;
   ps) echo "ghcr.io/vectorize-io/hindsight:1.1.0-slim"; sleep 30; exit 0 ;;
@@ -656,6 +676,7 @@ EOF
 chmod +x "$TK/bin/smoke.sh" "$TK/bin/restore-db.sh"
 cat > "$TK/bin/hs" <<EOF
 #!/bin/sh
+case "\$*" in *pg_namespace*) echo 0; exit 0 ;; esac
 case "\$1" in
   ps)
     shift

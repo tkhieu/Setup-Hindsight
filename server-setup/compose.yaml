@@ -47,6 +47,41 @@ services:
     # db` (compose detects the config change and recreates; `restart` is
     # not enough) — see docs/PLAYBOOK.md §6 for the one-time apply step.
     shm_size: "256m"
+    # max_locks_per_transaction: 64 (image default) -> 1024. Confirmed on
+    # the server (2026-12-29): `restore-db.sh --drill r2:latest` imported
+    # all data then failed creating indexes with `ERROR: out of shared
+    # memory` / `HINT: You might need to increase
+    # "max_locks_per_transaction"`. Full measured numbers (both object
+    # types, the live-app mechanism, the concurrency reproduction, and
+    # why 1024 and not some other value) are in docs/PLAYBOOK.md §6 "Lock-
+    # table capacity" — kept there, not duplicated here, so there is one
+    # place to update when the numbers change.
+    #
+    # Memory cost, measured via `pg_shmem_allocations` on a scratch
+    # pgvector/pgvector:pg18 container (sum of ALL rows, default vs 1024,
+    # nothing else changed): 157,040,640 bytes -> 211,402,752 bytes, i.e.
+    # ~54.4MB more shared memory reserved at Postgres startup, regardless
+    # of whether that capacity is ever used — on a host with ~6GB RAM,
+    # 128MB shared_buffers and 256m shm_size (above), this is a small,
+    # fixed, one-time addition, not a per-connection or per-bank cost.
+    #
+    # This is HEADROOM, not a permanent fix: restore-db.sh's own
+    # check_lock_capacity (which also budgets for live concurrent app
+    # queries, not just the dump — see its own comment) computes, from
+    # its formula, that it starts REFUSING at roughly 8-9x today's bank
+    # count — that is where our own conservative check trips, not a
+    # measured or predicted point where real lock-table exhaustion would
+    # actually occur; the true failure point could be higher or lower.
+    # Either way it is not an unlimited amount — the index count keeps
+    # growing with every new bank. Revisit this setting (and that check's
+    # own margin) well before bank count approaches that range, or sooner
+    # if the index-per-bank count itself changes.
+    #
+    # Takes effect only after the container is recreated (same mechanism
+    # as shm_size above — `bin/hs up -d db`; `restart` is NOT enough,
+    # this GUC is read only at Postgres startup) — see docs/PLAYBOOK.md
+    # §6 for the apply step, now covering both settings together.
+    command: ["postgres", "-c", "max_locks_per_transaction=1024"]
     environment:
       POSTGRES_USER: ${HINDSIGHT_DB_USER:-hindsight_user}
       POSTGRES_PASSWORD: ${HINDSIGHT_DB_PASSWORD:?set HINDSIGHT_DB_PASSWORD in secrets.env}

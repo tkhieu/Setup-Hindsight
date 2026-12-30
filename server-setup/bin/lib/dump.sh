@@ -198,39 +198,270 @@ dump_tmp_mktemp_template() {  # dump_tmp_mktemp_template <dir> <prefix>
 # checkout-specific <name-prefix> (see dump_tmp_name_prefix above), not
 # just this process's own lock.
 #
+# Two name shapes are swept, both covered by the SAME per-file safety
+# checks below:
+#   1. <prefix>.XXXXXX.sql.gz            -- the dump file itself
+#   2. <prefix>.XXXXXX.sql.gz.*.partial  -- rclone's own temp file for
+#      bin/restore-db.sh's R2 fetch (`rclone copyto r2:... $TMP`). Confirmed
+#      empirically against the pinned build (rclone-current-linux-*, per
+#      bin/install-systemd.sh; verified on v1.76.1): rclone's local backend
+#      never writes the destination in place -- it writes a SEPARATE file
+#      named "$TMP.<8-char-suffix>.partial" (mode 644, or whatever the
+#      fetching process's umask yields, regardless of $TMP's own
+#      pre-existing mode) alongside $TMP, then renames that OVER $TMP on
+#      success. A SIGKILL mid-fetch can leave this ".partial" sibling
+#      behind -- same as $TMP itself, it doesn't match the OLD sweep's
+#      exact-shape glob (the trailing ".partial" and its random suffix
+#      aren't part of dump_tmp_mktemp_template's shape), so it was never a
+#      sweep candidate before this. The suffix's exact length/charset is
+#      rclone-version behavior, not a documented contract, so it's matched
+#      with a plain `*` here rather than a fixed-width class -- still
+#      scoped tightly by the exact <prefix>.XXXXXX.sql.gz prefix on one
+#      side and the literal ".partial" suffix (plus the same
+#      regular-file/own-user checks) on the other.
+#
+# The ONE place that decides a candidate path is safe to remove, shared by
+# sweep_stale_dump_tmp below (a glob of possibly many stale files from a
+# PREVIOUS run) and bin/restore-db.sh's own cleanup of rclone's ".partial"
+# sibling for the CURRENT run's $TMP (previously its own separate, looser
+# `rm -f` with none of these checks) -- both now apply the exact same
+# rules instead of one path trusting the glob alone. Never follows a
+# symlink, never touches anything that is not a plain regular file, never
+# touches a file this user does not own, and a failed `rm` only warns
+# (never aborts the caller under `set -e`). An empty glob match (the
+# caller's `for` loop iterating over its own unexpanded pattern string, or
+# any other path that simply doesn't exist) is silently a no-op, not an
+# error. Always returns 0.
+safe_rm_dump_file() {  # safe_rm_dump_file <path>
+  local f="$1"
+  # `-L` alongside `-e` so a dangling symlink (which fails `-e`) is still
+  # recognized as a real directory entry, not silently treated as "no such
+  # path", right before the next check skips it anyway for being a
+  # symlink.
+  [ -e "$f" ] || [ -L "$f" ] || return 0
+  if [ -L "$f" ] || [ ! -f "$f" ]; then
+    return 0
+  fi
+  [ -O "$f" ] || return 0
+  rm -f -- "$f" || echo "WARNING: could not remove stale dump temp file '$f'" >&2
+  return 0
+}
+
 # Deliberately the narrowest possible blast radius, and deliberately never
 # lets a skip or a single failure abort the caller: only inside the given
 # directory (never backups/ itself); only names matching this checkout's
-# exact prefix AND the exact generated-name shape (dump_tmp_mktemp_template
-# above) -- e.g. a same-prefixed "<prefix>.notes" file is never a
-# candidate, because its tail isn't the shape mktemp actually produces; a
-# symlink, directory, or anything else that is not a plain regular file is
-# silently skipped, not followed or removed; only files this user owns are
-# candidates at all; and a failed `rm` on one of OUR OWN files prints a
-# warning and moves on instead of aborting the whole backup/restore run
-# under `set -e`. This function always returns 0.
+# exact prefix AND one of the two shapes above -- e.g. a same-prefixed
+# "<prefix>.notes" file is never a candidate, because its tail isn't
+# either shape; everything else about whether one specific candidate is
+# actually safe to remove is safe_rm_dump_file's call, not this function's
+# own. This function always returns 0.
 sweep_stale_dump_tmp() {  # sweep_stale_dump_tmp <dir> <name-prefix>
   local dir="$1" prefix="$2" glob_x f
   [ -d "$dir" ] || return 0
   glob_x="$(printf '%s' "$DUMP_TMP_MKTEMP_X" | sed 's/./?/g')"
   # "$dir/$prefix" quoted (dir/prefix can contain nothing glob-relevant,
-  # but quoting is still correct practice) -- $glob_x deliberately left
-  # UNQUOTED: it is nothing but literal '?' characters, and quoting them
-  # would suppress the very pathname expansion this loop depends on,
-  # silently turning every iteration into "no file is named exactly
-  # this literal pattern" and sweeping nothing at all.
-  for f in "$dir/$prefix".$glob_x.sql.gz; do
-    # An empty glob match leaves $f as the literal, unexpanded pattern.
-    # `-L` alongside `-e` so a dangling symlink (which fails `-e`) is still
-    # recognized as a real directory entry, not silently skipped as "no
-    # match", right before the next check skips it anyway for being a
-    # symlink.
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    if [ -L "$f" ] || [ ! -f "$f" ]; then
-      continue
-    fi
-    [ -O "$f" ] || continue
-    rm -f -- "$f" || echo "WARNING: could not remove stale dump temp file '$f'" >&2
+  # but quoting is still correct practice) -- $glob_x and the trailing
+  # `*` are deliberately left UNQUOTED: they are nothing but literal '?'/
+  # '*' pathname-expansion characters, and quoting them would suppress
+  # the very expansion this loop depends on, silently turning every
+  # iteration into "no file is named exactly this literal pattern" and
+  # sweeping nothing at all.
+  # shellcheck disable=SC2231  # intentional unquoted glob, see comment above
+  for f in "$dir/$prefix".$glob_x.sql.gz "$dir/$prefix".$glob_x.sql.gz.*.partial; do
+    safe_rm_dump_file "$f"
   done
   return 0
+}
+
+# count_dump_lock_objects <dump-file> -- prints exactly two lines on
+# success (NEEDED then BUSIEST, both non-negative integers) and returns 0;
+# on ANY decompression or parse failure, prints an error to stderr and
+# returns 1 instead -- never silently prints something that could be read
+# as "0 objects, ok" for a stream this could not actually read all the way
+# through, which is exactly the failure mode that would otherwise let a
+# corrupt/truncated dump skip this check entirely.
+#
+# A single streaming pass (awk) over the WHOLE decompressed dump, memory
+# bounded by the number of DISTINCT tables that have at least one index,
+# never by dump size or by how long any one line is: every byte of a
+# `COPY ... FROM stdin;` block's data (up to its own `\.` terminator) and
+# every dollar-quoted function/procedure/DO body (up to its OWN matching
+# `$tag$`/`$$` terminator -- pg_dump always closes what it opened with the
+# identical tag) is skipped outright, never evaluated against the
+# DDL/COPY patterns below -- so a free-text data row or a function body
+# that happens to CONTAIN text shaped like `CREATE INDEX ...` or
+# `COPY ... FROM stdin;` is never counted as one. Hindsight stores
+# arbitrary free text in memory_units, so this is reachable, not
+# theoretical.
+#
+# A dollar-quote OPENING tag is only ever looked for on a line belonging
+# to a statement that can actually carry one -- CREATE [OR REPLACE]
+# FUNCTION/PROCEDURE or DO -- never on an arbitrary line. Without that
+# restriction, a line like a CREATE INDEX's own WHERE/DEFAULT expression
+# containing a literal "$$" inside an ordinary single-quoted string (e.g.
+# `WHERE (bank = 'x$$y'::text)`) would be misread as OPENING a dollar-
+# quoted block, silently swallowing every statement after it as "inside
+# the body" until some unrelated line happened to contain the same "$$"
+# again -- a real, reproduced under-count, not theoretical (the live
+# schema has 241 real function bodies, so this path is exercised often).
+#
+# The table an index belongs to is found by walking its CREATE INDEX line
+# character-by-character from the start -- CREATE, optional UNIQUE,
+# INDEX, the index name, ON, optional ONLY, then the table name -- never
+# by a regex assuming the index name has no embedded space and ends at the
+# first one. Confirmed against a REAL pg_dump (pgvector/pgvector:pg18,
+# 2026-12-30) of a schema built to exercise exactly this: a quoted index
+# name containing a space, a schema name containing a space, a table name
+# with embedded doubled double-quotes, and a partitioned table (pg_dump
+# really does emit `CREATE INDEX idx ON ONLY schema.parent ...` for one) --
+# every one of those is attributed to the correct table, not to "ONLY" or
+# to a truncated fragment of a quoted name.
+count_dump_lock_objects() {  # count_dump_lock_objects <dump-file>
+  local dump="$1" out rc
+  # `set -o pipefail` inside this command substitution's OWN subshell (it
+  # never leaks to the caller) makes $? below reflect gunzip's exit code
+  # too, not just awk's -- without it, a failed gunzip piped into an awk
+  # that still exits 0 on the resulting empty input would be invisible to
+  # a caller that hasn't separately turned pipefail on for itself, which
+  # is exactly the "silently becomes 0 objects, ok" failure mode this
+  # function exists to avoid.
+  out="$(set -o pipefail; gunzip -c "$dump" 2>/dev/null | awk '
+    BEGIN { needed = 0; in_copy = 0; dollartag = ""; can_dollarquote = 0 }
+
+    function parse_ident(line, start,    i, n, ch, out) {
+      n = length(line)
+      i = start
+      while (i <= n && substr(line, i, 1) == " ") i++
+      out = ""
+      while (i <= n) {
+        ch = substr(line, i, 1)
+        if (ch == "\"") {
+          out = out ch
+          i++
+          while (i <= n) {
+            ch = substr(line, i, 1)
+            out = out ch
+            i++
+            if (ch == "\"") {
+              if (substr(line, i, 1) == "\"") {
+                out = out "\""
+                i++
+                continue
+              } else {
+                break
+              }
+            }
+          }
+        } else if (ch == ".") {
+          out = out ch
+          i++
+        } else if (ch ~ /[A-Za-z0-9_$]/) {
+          out = out ch
+          i++
+        } else {
+          break
+        }
+      }
+      return out
+    }
+
+    function extract_index_table(line,    i, tag) {
+      i = 8
+      if (substr(line, i, 7) == "UNIQUE ") i += 7
+      if (substr(line, i, 6) != "INDEX ") return ""
+      i += 6
+      tag = parse_ident(line, i)
+      if (tag == "") return ""
+      i += length(tag)
+      while (substr(line, i, 1) == " ") i++
+      if (substr(line, i, 3) != "ON ") return ""
+      i += 3
+      while (substr(line, i, 1) == " ") i++
+      if (substr(line, i, 5) == "ONLY ") {
+        i += 5
+        while (substr(line, i, 1) == " ") i++
+      }
+      tag = parse_ident(line, i)
+      return tag
+    }
+
+    {
+      line = $0
+
+      if (in_copy) {
+        if (line == "\\.") in_copy = 0
+        next
+      }
+      if (dollartag != "") {
+        if (index(line, dollartag) > 0) { dollartag = ""; can_dollarquote = 0 }
+        next
+      }
+
+      # Dollar-quote tags are only recognised on a line belonging to a
+      # statement that can actually CARRY a dollar-quoted body (CREATE
+      # [OR REPLACE] FUNCTION/PROCEDURE, DO) -- never on an arbitrary
+      # line like a CREATE INDEX whose WHERE/DEFAULT expression merely
+      # contains a literal "$$" inside a single-quoted string (e.g.
+      # `WHERE (bank = '"'"'x$$y'"'"'::text)`), which would otherwise be
+      # misread as OPENING a dollar-quoted block and silently swallow
+      # every statement after it until an unrelated "$$" happened to
+      # close it. can_dollarquote stays set across the (possibly
+      # multi-line) function/procedure/DO header until either a real
+      # dollar-quoted body opens (cleared when it later closes, above)
+      # or the statement ends with a bare `;` without ever opening one
+      # (a body-less C-language function, or a single-line statement).
+      if (!can_dollarquote && line ~ /^(CREATE( OR REPLACE)? (FUNCTION|PROCEDURE) |DO )/) {
+        can_dollarquote = 1
+      }
+      if (can_dollarquote) {
+        if (match(line, /\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$/)) {
+          tagtxt = substr(line, RSTART, RLENGTH)
+          cnt = 0
+          rest = line
+          while ((p = index(rest, tagtxt)) > 0) {
+            cnt++
+            rest = substr(rest, p + length(tagtxt))
+          }
+          if (cnt % 2 == 1) {
+            dollartag = tagtxt
+            next
+          }
+        }
+        if (line ~ /;[ \t]*$/) can_dollarquote = 0
+      }
+
+      if (line ~ /^COPY .*FROM stdin;$/) {
+        in_copy = 1
+        next
+      }
+
+      if (line ~ /^CREATE TABLE /) { needed++; next }
+      if (line ~ /^CREATE SEQUENCE /) { needed++; next }
+      if (line ~ /^    ADD CONSTRAINT /) { needed++; next }
+      if (line ~ /^CREATE INDEX /) {
+        needed++
+        t = extract_index_table(line)
+        if (t != "") tbl[t]++
+        next
+      }
+      if (line ~ /^CREATE UNIQUE INDEX /) {
+        needed++
+        t = extract_index_table(line)
+        if (t != "") tbl[t]++
+        next
+      }
+    }
+
+    END {
+      busiest = 0
+      for (k in tbl) if (tbl[k] > busiest) busiest = tbl[k]
+      print needed
+      print busiest
+    }
+  ')" || rc=$?
+  if [ "${rc:-0}" -ne 0 ]; then
+    echo "ERROR: could not decompress/parse '$dump' to estimate lock-table usage (gunzip/awk pipeline exited $rc) -- refusing rather than silently treating this as zero objects needed" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
 }

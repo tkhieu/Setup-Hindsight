@@ -14,6 +14,7 @@ cp "$SS/bin/restore-db.sh" "$TMP/bin/restore-db.sh"
 cp "$SS/bin/lib/env.sh" "$TMP/bin/lib/env.sh"
 cp "$SS/bin/lib/dump.sh" "$TMP/bin/lib/dump.sh"
 cp "$SS/bin/lib/lock.sh" "$TMP/bin/lib/lock.sh"
+cp "$SS/bin/lib/lock_capacity.sh" "$TMP/bin/lib/lock_capacity.sh"
 chmod +x "$TMP/bin/restore-db.sh"
 
 LIVE_DB=hindsight_db
@@ -39,10 +40,15 @@ case "\$1" in
     if [ -z "\$db" ]; then
       for a in "\$@"; do db="\$a"; done
     fi
-    if [ "\$db" = "$LIVE_DB" ]; then
-      echo "fake-hs: VIOLATION: touched live db '$LIVE_DB'" >&2
-      exit 9
-    fi
+    case "\$*" in
+      *pg_isready*) : ;;  # read-only readiness check -- restore-db.sh's shared "ensure db is up" preflight (now run for --drill too) issues this against the live db NAME, which is fine; it never mutates anything
+      *)
+        if [ "\$db" = "$LIVE_DB" ]; then
+          echo "fake-hs: VIOLATION: touched live db '$LIVE_DB'" >&2
+          exit 9
+        fi
+        ;;
+    esac
     has_stdin=0
     prev=""
     for a in "\$@"; do
@@ -101,10 +107,14 @@ printf '%s\n' "$out" | grep -q "Drill OK" || { echo "missing 'Drill OK' in outpu
 grep -q '^exec -T db createdb' "$HS_LOG" || { echo "expected a createdb call:"; cat "$HS_LOG"; exit 1; }
 grep -q '^exec -T db dropdb' "$HS_LOG" || { echo "expected a dropdb cleanup call:"; cat "$HS_LOG"; exit 1; }
 
-# The live db name must never appear anywhere in any call this script made
-# to hs — the strongest simple proof that the drill never touched it.
-if grep -q "$LIVE_DB" "$HS_LOG"; then
-  echo "drill referenced the live db name in an hs call:"
+# The live db name must never appear in any call that touches its DATA —
+# the strongest simple proof that the drill never touched it. The one
+# allowed exception is pg_isready, which restore-db.sh's shared "ensure db
+# is up" preflight (now run for --drill too, see its own comment) issues
+# against the live db NAME purely to check the server is accepting
+# connections at all -- it never reads or writes a row.
+if grep -v 'pg_isready' "$HS_LOG" | grep -q "$LIVE_DB"; then
+  echo "drill referenced the live db name in a non-pg_isready hs call:"
   cat "$HS_LOG"
   exit 1
 fi
